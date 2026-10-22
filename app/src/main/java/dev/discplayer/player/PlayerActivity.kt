@@ -1,0 +1,591 @@
+package dev.discplayer.player
+
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.KeyEvent
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import dev.discplayer.BuildConfig
+import dev.discplayer.R
+import dev.discplayer.databinding.ActivityPlayerBinding
+import dev.discplayer.databinding.ItemPanelBinding
+import dev.discplayer.library.Disc
+import dev.discplayer.library.DiscScanner
+import dev.discplayer.library.DiscType
+import dev.discplayer.library.ResumePoint
+import dev.discplayer.library.Store
+import dev.discplayer.ui.dp
+import dev.discplayer.ui.formatTime
+import org.videolan.libvlc.LibVLC
+import org.videolan.libvlc.Media
+import org.videolan.libvlc.MediaPlayer
+import java.io.File
+import java.text.DateFormat
+import java.util.Date
+
+private const val TAG = "BDP.Player"
+
+class PlayerActivity : AppCompatActivity() {
+    companion object {
+        const val EXTRA_PATH = "path"
+        const val EXTRA_MODE = "mode"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_TIME = "time"
+        const val MODE_MENUS = "menus"
+        const val MODE_FEATURE = "feature"
+        private const val OSD_TIMEOUT = 5000L
+    }
+
+    private lateinit var b: ActivityPlayerBinding
+    private lateinit var store: Store
+    private lateinit var disc: Disc
+    private lateinit var libVLC: LibVLC
+    private lateinit var mp: MediaPlayer
+    private lateinit var displayMatcher: DisplayModeMatcher
+
+    private var withMenus = true
+    private var resumeTitle = -1
+    private var resumeMs = 0L
+    private var startupDone = false      // initial title selection / resume applied
+    private var popupMode = false        // user opened a Blu-ray pop-up menu
+    private var lastMenuState = false
+    private var lastSave = 0L
+    private var pendingSeek: Long? = null
+    private var seekStep = 10_000L
+    private var lastTitle = -2
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val hideOsd = Runnable { setOsdVisible(false) }
+    private val hideFlash = Runnable { b.flash.visibility = View.GONE }
+    private val commitSeek = Runnable { pendingSeek?.let { seekTo(it) }; pendingSeek = null; b.seek.pendingMs = null }
+    private val ticker = object : Runnable {
+        override fun run() { tick(); handler.postDelayed(this, 500) }
+    }
+
+    // ------------------------------------------------------------------ lifecycle
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        b = ActivityPlayerBinding.inflate(layoutInflater)
+        setContentView(b.root)
+        store = Store(this)
+        displayMatcher = DisplayModeMatcher(this)
+
+        val path = intent.getStringExtra(EXTRA_PATH) ?: return finish()
+        disc = store.cachedLibrary().firstOrNull { it.path == path } ?: DiscScanner.identify(File(path)) ?: return finish()
+        withMenus = intent.getStringExtra(EXTRA_MODE) != MODE_FEATURE && disc.supportsMenus
+        resumeTitle = intent.getIntExtra(EXTRA_TITLE, -1)
+        resumeMs = intent.getLongExtra(EXTRA_TIME, 0)
+
+        val options = arrayListOf(
+            if (store.verboseLogging || BuildConfig.DEBUG) "-vv" else "-v",
+            "--audio-time-stretch",
+            if (store.audioPassthrough) "--spdif" else "--no-spdif",
+            "--deinterlace=-1",
+            "--deinterlace-mode=blend",
+        )
+        Log.i(TAG, "Opening ${disc.mrl} menus=$withMenus resume=$resumeTitle@$resumeMs options=$options")
+        libVLC = LibVLC(this, options)
+        mp = MediaPlayer(libVLC)
+        mp.attachViews(b.video, null, true, false)
+        mp.setEventListener(::onEvent)
+
+        b.osdTitle.text = disc.title
+        buildButtons()
+        b.panelList.layoutManager = LinearLayoutManager(this)
+        b.panelList.itemAnimator = null
+        start()
+    }
+
+    private fun start() {
+        val scheme = when {
+            disc.type == DiscType.DVD && withMenus -> "dvd"
+            disc.type == DiscType.DVD -> "dvdsimple"
+            else -> "bluray"
+        }
+        // Percent-encode the path (spaces, '#', '?' etc. in folder names); VLC decodes it again.
+        val mrl = scheme + "://" + Uri.encode(File(disc.path).absolutePath, "/")
+        Log.i(TAG, "MRL $mrl")
+        val media = Media(libVLC, Uri.parse(mrl))
+        media.setHWDecoderEnabled(true, false)
+        if (disc.type != DiscType.DVD) media.addOption(if (withMenus) ":bluray-menu" else ":no-bluray-menu")
+        mp.setMedia(media)
+        media.release()
+        b.spinner.visibility = View.VISIBLE
+        mp.play()
+        handler.post(ticker)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        saveResume(force = true)
+        // Leaving the activity (Home button, input switch): stop playback cleanly.
+        if (!isFinishing) finish()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        if (::mp.isInitialized) {
+            mp.setEventListener(null)
+            mp.stop()
+            mp.detachViews()
+            mp.release()
+            libVLC.release()
+        }
+        if (::displayMatcher.isInitialized) displayMatcher.restore()
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------ libVLC events
+
+    private fun onEvent(e: MediaPlayer.Event) {
+        when (e.type) {
+            MediaPlayer.Event.Opening -> Log.i(TAG, "Opening")
+            MediaPlayer.Event.Buffering -> b.spinner.visibility = if (e.buffering < 100f) View.VISIBLE else View.GONE
+            MediaPlayer.Event.Playing -> {
+                Log.i(TAG, "Playing")
+                b.spinner.visibility = View.GONE
+                b.error.visibility = View.GONE
+                applyStartup()
+            }
+            MediaPlayer.Event.Vout -> {
+                Log.i(TAG, "Vout count=${e.voutCount} track=${describeVideo()}")
+                b.spinner.visibility = View.GONE
+                applyStartup()
+                matchRefreshRate()
+            }
+            MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESSelected -> {
+                applyStartup()
+                matchRefreshRate()
+            }
+            MediaPlayer.Event.LengthChanged -> b.seek.lengthMs = e.lengthChanged
+            MediaPlayer.Event.EndReached -> {
+                Log.i(TAG, "EndReached")
+                store.clearResume(disc)
+                finish()
+            }
+            MediaPlayer.Event.EncounteredError -> {
+                Log.e(TAG, "EncounteredError for ${disc.mrl}")
+                b.spinner.visibility = View.GONE
+                b.error.visibility = View.VISIBLE
+                b.errorBody.text = buildString {
+                    append("The player couldn't open this disc.\n\n")
+                    if (withMenus && disc.type != DiscType.DVD)
+                        append("Try \"Main feature\" from the disc page — it skips the disc menus.\n\n")
+                    append(disc.path)
+                }
+            }
+        }
+    }
+
+    /** Once titles are known: resume position, or pick the main feature when menus are off. */
+    private fun applyStartup() {
+        if (startupDone) return
+        val titles = mp.getTitles() ?: return
+        if (titles.isEmpty()) return
+        startupDone = true
+        Log.i(TAG, "Titles: " + titles.mapIndexed { i, t -> "$i:${t.name ?: "-"}:${formatTime(t.duration)}${if (t.isMenu()) ":MENU" else ""}" }.joinToString())
+        if (resumeTitle >= 0 && resumeTitle < titles.size) {
+            if (mp.getTitle() != resumeTitle) mp.setTitle(resumeTitle)
+            handler.postDelayed({ mp.setTime(resumeMs) }, 400)
+            flash("Resuming at ${formatTime(resumeMs)}")
+            return
+        }
+        if (!withMenus) {
+            val main = titles.withIndex().filter { !it.value.isMenu() }.maxByOrNull { it.value.duration }?.index ?: return
+            if (mp.getTitle() != main) {
+                Log.i(TAG, "Selecting main feature title $main")
+                mp.setTitle(main)
+            }
+        }
+    }
+
+    private fun matchRefreshRate() {
+        if (!store.matchFrameRate || inDiscMenu()) return
+        val vt = mp.getCurrentVideoTrack() ?: return
+        if (vt.frameRateDen <= 0 || vt.frameRateNum <= 0) return
+        displayMatcher.match(vt.frameRateNum.toFloat() / vt.frameRateDen)
+    }
+
+    private fun describeVideo(): String {
+        val vt = mp.getCurrentVideoTrack() ?: return "no video"
+        val fps = if (vt.frameRateDen > 0) "%.3f".format(vt.frameRateNum.toFloat() / vt.frameRateDen) else "?"
+        return "${vt.codec} ${vt.width}x${vt.height} ${fps}fps"
+    }
+
+    // ------------------------------------------------------------------ periodic UI update
+
+    private fun inDiscMenu(): Boolean {
+        if (!withMenus) return false
+        if (popupMode) return true
+        val titles = mp.getTitles() ?: return false
+        val cur = mp.getTitle()
+        return cur in titles.indices && titles[cur].isMenu()
+    }
+
+    private fun tick() {
+        val menu = inDiscMenu()
+        if (menu != lastMenuState) {
+            lastMenuState = menu
+            Log.i(TAG, "Disc menu mode: $menu (title=${mp.getTitle()}, popup=$popupMode)")
+            if (menu) setOsdVisible(false)
+        }
+        b.menuHint.visibility = if (menu && b.panel.visibility != View.VISIBLE) View.VISIBLE else View.GONE
+        b.menuHint.text = if (popupMode) "Pop-up menu  ·  ◀ ▲ ▼ ▶ navigate  ·  OK select  ·  BACK close"
+            else "Disc menu  ·  ◀ ▲ ▼ ▶ navigate  ·  OK select"
+
+        val t = mp.getTitle()
+        if (t != lastTitle) {
+            lastTitle = t
+            b.seek.chapterOffsets = mp.getChapters(-1)?.map { it.timeOffset } ?: emptyList()
+            matchRefreshRate()
+        }
+        if (b.osd.visibility == View.VISIBLE) updateOsd()
+        saveResume()
+    }
+
+    private fun updateOsd() {
+        val len = mp.getLength()
+        val time = mp.getTime()
+        b.seek.lengthMs = len
+        b.seek.timeMs = time
+        b.timeCurrent.text = formatTime(pendingSeek ?: time)
+        b.timeTotal.text = if (len > 0) "-" + formatTime(len - (pendingSeek ?: time)) else ""
+        b.clock.text = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
+        val titles = mp.getTitles()
+        val t = mp.getTitle()
+        val chapters = mp.getChapters(-1)
+        val parts = mutableListOf<String>()
+        if (titles != null && titles.size > 1 && t >= 0) parts += "Title ${t + 1} of ${titles.size}"
+        if (chapters != null && chapters.size > 1) parts += "Chapter ${mp.getChapter() + 1} of ${chapters.size}"
+        if (len > 0) parts += "Ends at " + DateFormat.getTimeInstance(DateFormat.SHORT)
+            .format(Date(System.currentTimeMillis() + (len - time)))
+        b.osdPosition.text = parts.joinToString("   ·   ")
+        b.osdTech.text = listOf(describeVideo(), "out ${displayMatcher.describeCurrent()}",
+            if (withMenus) "menus on" else "menus off").joinToString("   ")
+        playPauseButton?.text = if (mp.isPlaying()) "Pause" else "Play"
+    }
+
+    private fun saveResume(force: Boolean = false) {
+        if (!::mp.isInitialized || !startupDone) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSave < 10_000) return
+        lastSave = now
+        if (inDiscMenu()) return
+        val len = mp.getLength()
+        val time = mp.getTime()
+        if (len <= 0 || time < 60_000) return            // don't remember the first minute
+        if (time > len * 0.95) { store.clearResume(disc); return }
+        store.saveResume(disc, ResumePoint(mp.getTitle(), time, len, withMenus, now))
+    }
+
+    // ------------------------------------------------------------------ OSD
+
+    private var playPauseButton: TextView? = null
+
+    private fun buildButtons() {
+        fun button(label: String, action: () -> Unit): TextView {
+            val tv = TextView(this, null, 0, R.style.ActionButton)
+            tv.text = label
+            tv.setOnClickListener { action(); bumpOsd() }
+            b.buttons.addView(tv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { marginEnd = dp(12) })
+            return tv
+        }
+        playPauseButton = button("Pause") { togglePause() }
+        if (withMenus) button("Disc menu") { openDiscMenu() }
+        button("Audio") { showAudio() }
+        button("Subtitles") { showSubtitles() }
+        button("Chapters") { showChapters() }
+        button("Titles") { showTitles() }
+        button("Picture") { showPicture() }
+    }
+
+    private fun setOsdVisible(visible: Boolean) {
+        handler.removeCallbacks(hideOsd)
+        if (visible) {
+            updateOsd()
+            if (b.osd.visibility != View.VISIBLE) {
+                b.osd.visibility = View.VISIBLE
+                b.osd.alpha = 0f
+                b.osd.animate().alpha(1f).setDuration(150).start()
+                b.seek.requestFocus()
+            }
+            handler.postDelayed(hideOsd, OSD_TIMEOUT)
+        } else if (b.osd.visibility == View.VISIBLE) {
+            b.osd.animate().alpha(0f).setDuration(200).withEndAction { b.osd.visibility = View.GONE }.start()
+        }
+    }
+
+    private fun bumpOsd() {
+        if (b.osd.visibility == View.VISIBLE) {
+            handler.removeCallbacks(hideOsd)
+            handler.postDelayed(hideOsd, OSD_TIMEOUT)
+        }
+    }
+
+    private fun flash(text: String) {
+        b.flash.text = text
+        b.flash.visibility = View.VISIBLE
+        handler.removeCallbacks(hideFlash)
+        handler.postDelayed(hideFlash, 1200)
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    private fun togglePause() {
+        if (mp.isPlaying()) { mp.pause(); flash("❚❚  Paused") } else { mp.play(); flash("▶  Play") }
+        updateOsd()
+    }
+
+    private fun seekBy(deltaMs: Long) {
+        val len = mp.getLength()
+        if (len <= 0) return
+        val base = pendingSeek ?: mp.getTime()
+        val target = (base + deltaMs).coerceIn(0, len - 1000)
+        pendingSeek = target
+        b.seek.pendingMs = target
+        flash((if (deltaMs > 0) "▶▶  " else "◀◀  ") + formatTime(target))
+        if (b.osd.visibility == View.VISIBLE) updateOsd()
+        handler.removeCallbacks(commitSeek)
+        handler.postDelayed(commitSeek, 600) // coalesce repeated presses into one seek
+    }
+
+    private fun seekTo(ms: Long) {
+        Log.i(TAG, "Seek to ${formatTime(ms)}")
+        mp.setTime(ms)
+    }
+
+    private fun openDiscMenu() {
+        setOsdVisible(false)
+        val titles = mp.getTitles()
+        if (disc.type == DiscType.DVD) {
+            val menu = titles?.indexOfFirst { it.isMenu() } ?: -1
+            Log.i(TAG, "DVD menu -> title $menu")
+            if (menu >= 0) mp.setTitle(menu) else flash("This disc has no menu")
+        } else {
+            // Blu-ray: the pop-up menu (shown over the film) is what the remote's MENU key does on a real player.
+            Log.i(TAG, "BD pop-up menu toggle")
+            mp.navigate(MediaPlayer.Navigate.Popup)
+            popupMode = !popupMode
+        }
+    }
+
+    private fun goToTopMenu() {
+        val menu = mp.getTitles()?.indexOfFirst { it.isMenu() } ?: -1
+        if (menu >= 0) { popupMode = false; mp.setTitle(menu) } else flash("No top menu")
+    }
+
+    private fun navigate(dir: Int) {
+        mp.navigate(dir)
+    }
+
+    // ------------------------------------------------------------------ side panel
+
+    private data class Option(val label: String, val sub: String? = null, val selected: Boolean = false, val action: () -> Unit)
+
+    private fun showPanel(title: String, options: List<Option>) {
+        if (options.isEmpty()) { flash("Nothing to choose"); return }
+        setOsdVisible(false)
+        b.panelTitle.text = title
+        b.panelList.adapter = PanelAdapter(options)
+        b.panel.visibility = View.VISIBLE
+        b.panel.translationX = dp(380).toFloat()
+        b.panel.animate().translationX(0f).setDuration(180).start()
+        val sel = options.indexOfFirst { it.selected }.coerceAtLeast(0)
+        b.panelList.scrollToPosition(sel)
+        b.panelList.post { b.panelList.findViewHolderForAdapterPosition(sel)?.itemView?.requestFocus() }
+    }
+
+    private fun hidePanel() {
+        b.panel.animate().translationX(dp(380).toFloat()).setDuration(150).withEndAction { b.panel.visibility = View.GONE }.start()
+    }
+
+    private fun showAudio() {
+        val cur = mp.getAudioTrack()
+        val tracks = mp.getAudioTracks()?.filter { it.id >= 0 } ?: emptyList()
+        showPanel("Audio", tracks.map { t ->
+            Option(t.name ?: "Track ${t.id}", selected = t.id == cur) { mp.setAudioTrack(t.id); flash("Audio: ${t.name}") }
+        })
+    }
+
+    private fun showSubtitles() {
+        val cur = mp.getSpuTrack()
+        val tracks = mp.getSpuTracks() ?: emptyArray()
+        showPanel("Subtitles", tracks.map { t ->
+            val name = if (t.id < 0) "Off" else t.name ?: "Track ${t.id}"
+            Option(name, selected = t.id == cur) { mp.setSpuTrack(t.id); flash("Subtitles: $name") }
+        })
+    }
+
+    private fun showChapters() {
+        val chapters = mp.getChapters(-1) ?: emptyArray()
+        val cur = mp.getChapter()
+        showPanel("Chapters", chapters.mapIndexed { i, c ->
+            Option(c.name?.takeIf { it.isNotBlank() } ?: "Chapter ${i + 1}", formatTime(c.timeOffset), i == cur) {
+                mp.setChapter(i)
+            }
+        })
+    }
+
+    private fun showTitles() {
+        val titles = mp.getTitles() ?: emptyArray()
+        val cur = mp.getTitle()
+        val main = titles.withIndex().filter { !it.value.isMenu() }.maxByOrNull { it.value.duration }?.index
+        showPanel("Titles", titles.mapIndexed { i, t ->
+            val label = when {
+                t.isMenu() -> t.name?.takeIf { it.isNotBlank() } ?: "Disc menu"
+                else -> t.name?.takeIf { it.isNotBlank() } ?: "Title ${i + 1}"
+            }
+            val sub = buildString {
+                if (t.duration > 0) append(formatTime(t.duration))
+                if (i == main) append("   ·   Main feature")
+            }.ifEmpty { null }
+            Option(label, sub, i == cur) {
+                popupMode = false
+                mp.setTitle(i)
+            }
+        } + if (withMenus && disc.type != DiscType.DVD && titles.any { it.isMenu() })
+            listOf(Option("Top menu") { goToTopMenu() }) else emptyList())
+    }
+
+    private fun showPicture() {
+        val cur = mp.getVideoScale()
+        val modes = listOf(
+            "Fit to screen" to MediaPlayer.ScaleType.SURFACE_BEST_FIT,
+            "Fill (crop)" to MediaPlayer.ScaleType.SURFACE_FIT_SCREEN,
+            "Stretch" to MediaPlayer.ScaleType.SURFACE_FILL,
+            "16:9" to MediaPlayer.ScaleType.SURFACE_16_9,
+            "4:3" to MediaPlayer.ScaleType.SURFACE_4_3,
+            "Original size" to MediaPlayer.ScaleType.SURFACE_ORIGINAL,
+        )
+        showPanel("Picture", modes.map { (label, s) -> Option(label, selected = s == cur) { mp.setVideoScale(s); flash(label) } })
+    }
+
+    private inner class PanelAdapter(val options: List<Option>) : RecyclerView.Adapter<PanelAdapter.VH>() {
+        inner class VH(val pb: ItemPanelBinding) : RecyclerView.ViewHolder(pb.root)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
+            VH(ItemPanelBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+
+        override fun getItemCount() = options.size
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val o = options[position]
+            holder.pb.label.text = o.label
+            holder.pb.sublabel.text = o.sub
+            holder.pb.sublabel.visibility = if (o.sub != null) View.VISIBLE else View.GONE
+            holder.pb.check.visibility = if (o.selected) View.VISIBLE else View.INVISIBLE
+            holder.pb.root.setOnClickListener { o.action(); hidePanel() }
+        }
+    }
+
+    // ------------------------------------------------------------------ remote control
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && BuildConfig.DEBUG)
+            Log.d(TAG, "key ${KeyEvent.keyCodeToString(event.keyCode)} repeat=${event.repeatCount}")
+        if (event.action == KeyEvent.ACTION_DOWN && handleKey(event)) return true
+        if (event.action == KeyEvent.ACTION_UP && isConsumedKey(event.keyCode)) return true
+        val r = super.dispatchKeyEvent(event)
+        bumpOsd()
+        return r
+    }
+
+    private fun isConsumedKey(code: Int) = code in setOf(
+        KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_GUIDE,
+    )
+
+    private fun handleKey(e: KeyEvent): Boolean {
+        val code = e.keyCode
+        val panelOpen = b.panel.visibility == View.VISIBLE
+        val osdOpen = b.osd.visibility == View.VISIBLE
+        val menu = inDiscMenu()
+
+        // Keys that work everywhere
+        when (code) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> { togglePause(); return true }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> { if (!mp.isPlaying()) togglePause(); return true }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> { if (mp.isPlaying()) togglePause(); return true }
+            KeyEvent.KEYCODE_MEDIA_STOP -> { finish(); return true }
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { seekBy(30_000); return true }
+            KeyEvent.KEYCODE_MEDIA_REWIND -> { seekBy(-10_000); return true }
+            KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_CHANNEL_UP -> { mp.nextChapter(); flash("Next chapter"); return true }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_CHANNEL_DOWN -> { mp.previousChapter(); flash("Previous chapter"); return true }
+            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_GUIDE, KeyEvent.KEYCODE_PROG_BLUE ->
+                { if (withMenus) openDiscMenu() else showTitles(); return true }
+            KeyEvent.KEYCODE_PROG_RED, KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK -> { showAudio(); return true }
+            KeyEvent.KEYCODE_PROG_GREEN, KeyEvent.KEYCODE_CAPTIONS -> { showSubtitles(); return true }
+            KeyEvent.KEYCODE_PROG_YELLOW -> { showChapters(); return true }
+            KeyEvent.KEYCODE_INFO -> { setOsdVisible(!osdOpen); return true }
+        }
+
+        if (code == KeyEvent.KEYCODE_BACK) {
+            when {
+                panelOpen -> hidePanel()
+                osdOpen -> setOsdVisible(false)
+                popupMode -> { mp.navigate(MediaPlayer.Navigate.Popup); popupMode = false }
+                else -> finish()
+            }
+            return true
+        }
+
+        if (panelOpen) return false // normal list focus navigation
+
+        // Remote drives the disc's own menu
+        if (menu && !osdOpen) {
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_UP -> navigate(MediaPlayer.Navigate.Up)
+                KeyEvent.KEYCODE_DPAD_DOWN -> navigate(MediaPlayer.Navigate.Down)
+                KeyEvent.KEYCODE_DPAD_LEFT -> navigate(MediaPlayer.Navigate.Left)
+                KeyEvent.KEYCODE_DPAD_RIGHT -> navigate(MediaPlayer.Navigate.Right)
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    navigate(MediaPlayer.Navigate.Activate)
+                }
+                else -> return false
+            }
+            return true
+        }
+
+        if (!osdOpen) {
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> { togglePause(); setOsdVisible(true); return true }
+                KeyEvent.KEYCODE_DPAD_LEFT -> { seekBy(-accelerated(e)); return true }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> { seekBy(accelerated(e)); return true }
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> { setOsdVisible(true); return true }
+            }
+            return false
+        }
+
+        // OSD open: the seek bar takes left/right; buttons use normal focus.
+        if (b.seek.isFocused) {
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> { seekBy(-accelerated(e)); bumpOsd(); return true }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> { seekBy(accelerated(e)); bumpOsd(); return true }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> { togglePause(); bumpOsd(); return true }
+                KeyEvent.KEYCODE_DPAD_DOWN -> { b.buttons.getChildAt(0)?.requestFocus(); bumpOsd(); return true }
+            }
+        } else if (code == KeyEvent.KEYCODE_DPAD_UP && b.buttons.focusedChild != null) {
+            b.seek.requestFocus(); bumpOsd(); return true
+        }
+        return false
+    }
+
+    /** Holding left/right accelerates: 10 s, then 30 s, then 2 min steps. */
+    private fun accelerated(e: KeyEvent): Long {
+        seekStep = when {
+            e.repeatCount > 20 -> 120_000
+            e.repeatCount > 6 -> 30_000
+            else -> 10_000
+        }
+        return seekStep
+    }
+}
