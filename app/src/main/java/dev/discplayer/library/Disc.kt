@@ -7,6 +7,8 @@ enum class DiscType(val label: String) {
     DVD("DVD"),
     BLURAY("BLU-RAY"),
     UHD("4K ULTRA HD"),
+    /** A folder of MakeMKV video files (title_t00.mkv, ...): each file is one title. */
+    MKV("VIDEO FILES"),
 }
 
 /**
@@ -31,7 +33,13 @@ data class Disc(
      * percent-encoded (spaces, '#', '?' in names); VLC decodes it again.
      */
     val mrl: String
-        get() = (if (type == DiscType.DVD) "dvd://" else "bluray://") + Uri.encode(File(path).absolutePath, "/")
+        get() = when (type) {
+            DiscType.DVD -> "dvd://"
+            DiscType.MKV -> "file://"   // the folder; the player opens its files one by one
+            else -> "bluray://"
+        } + Uri.encode(File(path).absolutePath, "/")
 
-    val supportsMenus: Boolean get() = type == DiscType.DVD || !hasJavaMenus
+    val isBluRay: Boolean get() = type == DiscType.BLURAY || type == DiscType.UHD
+
+    val supportsMenus: Boolean get() = type == DiscType.DVD || (isBluRay && !hasJavaMenus)
 }

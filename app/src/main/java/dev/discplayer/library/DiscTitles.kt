@@ -25,12 +25,31 @@ object TitleProbe {
      * Opens the disc in libVLC without video or audio, exactly as the player will (same MRL,
      * menus off), and reads its title list, so the indices match the player's. About a second.
      */
-    suspend fun probe(context: Context, disc: Disc): List<DiscTitle>? = withContext(Dispatchers.Main) {
+    suspend fun probe(context: Context, disc: Disc): List<DiscTitle>? {
+        if (disc.type == DiscType.MKV) return probeFiles(context, disc)
+        return probeDisc(context, disc)
+    }
+
+    /** A MakeMKV folder: each file is a title; its length comes from parsing the file. */
+    private suspend fun probeFiles(context: Context, disc: Disc): List<DiscTitle> = withContext(Dispatchers.IO) {
+        val libVLC = LibVLC(context, arrayListOf("-q"))
+        try {
+            DiscScanner.mkvFiles(java.io.File(disc.path)).mapIndexed { i, f ->
+                val media = Media(libVLC, f.absolutePath)
+                try {
+                    media.parse(IMedia.Parse.ParseLocal)
+                    DiscTitle(i, media.duration.coerceAtLeast(0), false)
+                } finally { media.release() }
+            }.also { Log.i(TAG, "${disc.title}: " + it.joinToString { t -> "${t.index}:${t.durationMs}ms" }) }
+        } finally { libVLC.release() }
+    }
+
+    private suspend fun probeDisc(context: Context, disc: Disc): List<DiscTitle>? = withContext(Dispatchers.Main) {
         val libVLC = LibVLC(context, arrayListOf("--no-video", "--no-audio", "--no-spu", "-q"))
         val mp = MediaPlayer(libVLC)
         try {
             val media = Media(libVLC, android.net.Uri.parse(disc.mrl))
-            if (disc.type != DiscType.DVD) media.addOption(":no-bluray-menu")
+            if (disc.isBluRay) media.addOption(":no-bluray-menu")
             mp.media = media
             media.release()
             mp.play()
@@ -46,7 +65,7 @@ object TitleProbe {
             }
             Log.i(TAG, "${disc.title}: " + (titles?.mapIndexed { i, t -> "$i:${t.duration}ms${if (t.isMenu) ":menu" else ""}" }?.joinToString() ?: "timed out"))
             val result = titles?.mapIndexed { i, t -> DiscTitle(i, t.duration, t.isMenu) }
-            if (result != null && disc.type != DiscType.DVD) withContext(Dispatchers.IO) { withPlaylists(disc, result) } else result
+            if (result != null && disc.isBluRay) withContext(Dispatchers.IO) { withPlaylists(disc, result) } else result
         } finally {
             // Stopping can block while the demuxer winds down; keep that off the UI thread.
             Thread { mp.stop(); mp.release(); libVLC.release() }.start()

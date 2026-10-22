@@ -84,7 +84,7 @@ object DiscScanner {
         val userCover = if (isImage) siblingImage(target, "", "-poster", "-cover") ?: userImage(target.parentFile, "poster", "cover", "folder")
             else userImage(target, "poster", "cover", "folder")
         val userBackdrop = if (isImage) siblingImage(target, "-fanart", "-backdrop") else userImage(target, "fanart", "backdrop", "background")
-        val name = if (isImage) imageTitle(target) else prettify(target.name)
+        val name = discName(target)
 
         val index = fs.read("BDMV/index.bdmv", 8)
         if (index != null) {
@@ -115,14 +115,33 @@ object DiscScanner {
             ).also { if (isImage) Log.d(TAG, "Image ${target.name} -> DVD") }
         }
         if (isImage) Log.i(TAG, "Not a disc image: $target (root=${fs.list("")?.map { it.name }})")
+        else if (mkvFiles(target).isNotEmpty()) {
+            return Disc(
+                path = target.absolutePath,
+                title = name,
+                type = DiscType.MKV,
+                hasJavaMenus = false,
+                coverPath = userCover,
+                backdropPath = userBackdrop ?: userCover,
+                volumeName = volume,
+            )
+        }
         return null
     }
 
-    /** "Season 1/Disc1.iso" -> "Season 1 Disc1"; "BRAVE.iso" -> "Brave". */
-    private fun imageTitle(iso: File): String {
-        val base = iso.nameWithoutExtension
+    /** MakeMKV names its files <name>_tNN.mkv; requiring that keeps a folder of loose films from becoming one "disc". */
+    private val makeMkvFile = Regex("(?i).+_t\\d{2,3}\\.mkv")
+
+    /** The video files of a MakeMKV ("MKV" mode) folder, in title order. */
+    fun mkvFiles(dir: File): List<File> =
+        dir.listFiles { f -> f.isFile && !f.name.startsWith(".") && makeMkvFile.matches(f.name) }
+            ?.sortedBy { it.name.lowercase() } ?: emptyList()
+
+    /** "SexAndTheCityS2/Disc1(.iso)" -> "Sex And The City S2 Disc 1"; "BRAVE.iso" -> "Brave". */
+    private fun discName(target: File): String {
+        val base = if (target.isFile) target.nameWithoutExtension else target.name
         val generic = Regex("(?i)(disc|disk|d|dvd|bd)[ _-]?\\d+|video_ts|image|movie")
-        return if (generic.matches(base) && iso.parentFile != null) prettify(iso.parentFile!!.name) + " " + prettify(base)
+        return if (generic.matches(base) && target.parentFile != null) prettify(target.parentFile!!.name) + " " + prettify(base)
         else prettify(base)
     }
 

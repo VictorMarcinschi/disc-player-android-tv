@@ -46,7 +46,7 @@ fun fillBadges(container: LinearLayout, disc: Disc, episodes: Int = 0) {
     pill(disc.type.label, accent = disc.type == DiscType.UHD)
     if (disc.type == DiscType.UHD) pill("HDR")
     if (episodes > 0) pill("$episodes EPISODES")
-    pill(if (disc.supportsMenus) "DISC MENUS" else "JAVA MENUS")
+    if (disc.type != DiscType.MKV) pill(if (disc.supportsMenus) "DISC MENUS" else "JAVA MENUS")
     if (disc.volumeName.isNotBlank()) pill(disc.volumeName.uppercase())
 }
 
@@ -60,8 +60,10 @@ fun describe(disc: Disc, resume: ResumePoint?, episodes: List<Int> = emptyList()
             (if (resume.lengthMs > 0) " of ${formatTime(resume.lengthMs)}" else "")
     }
     parts += when {
+        episodes.isNotEmpty() && disc.type == DiscType.MKV -> "${episodes.size} episodes as video files. Play them all in a row or pick one."
         episodes.isNotEmpty() && disc.supportsMenus -> "${episodes.size} episodes. Play them all in a row, pick one, or use the disc's own menu."
         episodes.isNotEmpty() -> "${episodes.size} episodes. Play them all in a row or pick one. This disc's Java (BD-J) menus can't run on Android."
+        disc.type == DiscType.MKV -> "Video files (no disc menus). Plays the main video; the other files are under Titles in the player."
         disc.type == DiscType.DVD -> "Plays with the original DVD menus."
         disc.supportsMenus -> "Plays with the original Blu-ray menus."
         else -> "This disc uses Java (BD-J) menus, which can't run on Android. It plays the main video, and titles, chapters, audio and subtitles are in the player menu."

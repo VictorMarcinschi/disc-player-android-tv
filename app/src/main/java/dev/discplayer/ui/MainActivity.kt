@@ -121,6 +121,7 @@ class MainActivity : AppCompatActivity() {
             Row("4K Ultra HD", discs.filter { it.type == DiscType.UHD }).takeIf { it.items.isNotEmpty() },
             Row("Blu-ray", discs.filter { it.type == DiscType.BLURAY }).takeIf { it.items.isNotEmpty() },
             Row("DVD", discs.filter { it.type == DiscType.DVD }).takeIf { it.items.isNotEmpty() },
+            Row("Video files", discs.filter { it.type == DiscType.MKV }).takeIf { it.items.isNotEmpty() },
         )
         b.empty.visibility = if (discs.isEmpty()) View.VISIBLE else View.GONE
         b.hero.visibility = if (discs.isEmpty()) View.INVISIBLE else View.VISIBLE

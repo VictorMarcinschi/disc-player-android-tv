@@ -79,6 +79,8 @@ class PlayerActivity : AppCompatActivity() {
     private var lastPlayTimeMs = 0L      // where the current (non-menu) title was at the last tick,
     private var lastPlayLengthMs = 0L    // to tell a normal ending from a damaged disc
     private var errorShown = false
+    private var files: List<File> = emptyList()   // a MakeMKV folder: one file per title
+    private var fileIndex = 0
 
     private val handler = Handler(Looper.getMainLooper())
     private val hideOsd = Runnable { setOsdVisible(false) }
@@ -102,9 +104,17 @@ class PlayerActivity : AppCompatActivity() {
         withMenus = intent.getStringExtra(EXTRA_MODE) != MODE_FEATURE && disc.supportsMenus
         resumeTitle = intent.getIntExtra(EXTRA_TITLE, -1)
         resumeMs = intent.getLongExtra(EXTRA_TIME, 0)
+        if (disc.type == DiscType.MKV) {
+            files = DiscScanner.mkvFiles(File(disc.path))
+            if (files.isEmpty()) return finish()
+        }
         episodes = intent.getIntArrayExtra(EXTRA_EPISODES) ?: IntArray(0)
         episodePos = intent.getIntExtra(EXTRA_EPISODE, 0).coerceIn(0, maxOf(episodes.size - 1, 0))
         if (episodes.isNotEmpty() && resumeTitle < 0) resumeTitle = episodes[episodePos]
+        if (files.isNotEmpty() && resumeTitle < 0) {
+            // Main video of a video-file folder: the longest file (lengths come from the disc page's probe).
+            resumeTitle = store.titles(disc)?.maxByOrNull { it.durationMs }?.index ?: 0
+        }
 
         val options = arrayListOf(
             if (store.verboseLogging || BuildConfig.DEBUG) "-vv" else "-v",
@@ -131,9 +141,13 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun start() {
         // Without menus we jump straight to the main video's title once titles are known.
-        val media = Media(libVLC, Uri.parse(disc.mrl))
+        val media = if (files.isNotEmpty()) {
+            fileIndex = resumeTitle.coerceIn(0, files.size - 1)
+            Log.i(TAG, "File ${files[fileIndex].name}")
+            Media(libVLC, files[fileIndex].absolutePath)
+        } else Media(libVLC, Uri.parse(disc.mrl))
         media.setHWDecoderEnabled(true, false)
-        if (disc.type != DiscType.DVD) media.addOption(if (withMenus) ":bluray-menu" else ":no-bluray-menu")
+        if (disc.isBluRay) media.addOption(if (withMenus) ":bluray-menu" else ":no-bluray-menu")
         mp.setMedia(media)
         media.release()
         b.spinner.visibility = View.VISIBLE
@@ -195,14 +209,14 @@ class PlayerActivity : AppCompatActivity() {
     /** Once titles are known: resume position (or episode), or pick the main video when menus are off. */
     private fun applyStartup() {
         if (startupDone) return
-        val titles = mp.getTitles() ?: return
+        val titles = titleList() ?: return
         if (titles.isEmpty()) return
         // Titles can be listed before their lengths are known; picking the "longest" then would pick title 0.
         if (resumeTitle < 0 && !withMenus && titles.none { it.duration > 0 }) return
         startupDone = true
         Log.i(TAG, "Titles: " + titles.mapIndexed { i, t -> "$i:${t.name ?: "-"}:${formatTime(t.duration)}${if (t.isMenu()) ":MENU" else ""}" }.joinToString())
         if (resumeTitle >= 0 && resumeTitle < titles.size) {
-            if (mp.getTitle() != resumeTitle) mp.setTitle(resumeTitle)
+            if (currentTitle() != resumeTitle) selectTitle(resumeTitle)
             titleSwitchAt = System.currentTimeMillis()
             if (resumeMs > 0) {
                 handler.postDelayed({ mp.setTime(resumeMs) }, 400)
@@ -214,9 +228,9 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (!withMenus) {
             val main = titles.withIndex().filter { !it.value.isMenu() }.maxByOrNull { it.value.duration }?.index ?: return
-            if (mp.getTitle() != main) {
+            if (currentTitle() != main) {
                 Log.i(TAG, "Selecting main video title $main")
-                mp.setTitle(main)
+                selectTitle(main)
             }
         }
     }
@@ -229,12 +243,12 @@ class PlayerActivity : AppCompatActivity() {
     private fun videoFps(): Float? {
         val vt = currentVideoTrack()
         if (vt != null && vt.frameRateDen > 0 && vt.frameRateNum > 0) return vt.frameRateNum.toFloat() / vt.frameRateDen
-        return dvdFps[mp.getTitle()]
+        return dvdFps[currentTitle()]
     }
 
     private fun matchRefreshRate() {
         // Never for menus: a DVD's menus can be NTSC while the episodes are PAL, and every switch blanks the TV.
-        if (!store.matchFrameRate || inDiscMenu() || isMenuTitle(mp.getTitle())) return
+        if (!store.matchFrameRate || inDiscMenu() || isMenuTitle(currentTitle())) return
         val fps = videoFps() ?: return
         if (fps == matchedFps) return
         matchedFps = fps
@@ -262,6 +276,35 @@ class PlayerActivity : AppCompatActivity() {
         val fps = videoFps()?.let { "%.3f".format(it) } ?: "?"
         val size = if (vt.width > 0) " ${vt.width}x${vt.height}" else ""
         return "${vt.codec}$size ${fps}fps"
+    }
+
+    // ------------------------------------------------------------------ titles
+
+    /** A title as the player sees it: one of the disc's titles, or one file of a video-file folder. */
+    private class TitleInfo(val duration: Long, private val menu: Boolean, val name: String?) {
+        fun isMenu() = menu
+    }
+
+    private fun titleList(): List<TitleInfo>? {
+        if (files.isEmpty()) return mp.getTitles()?.map { TitleInfo(it.duration, it.isMenu(), it.name) }
+        val known = fileTitles
+        return files.mapIndexed { i, f ->
+            TitleInfo(known.firstOrNull { it.index == i }?.durationMs ?: 0, false, f.nameWithoutExtension)
+        }
+    }
+
+    private val fileTitles by lazy { store.titles(disc).orEmpty() }
+
+    private fun currentTitle(): Int = if (files.isNotEmpty()) fileIndex else mp.getTitle()
+
+    /** A disc changes title in place; a video-file folder opens the other file. */
+    private fun selectTitle(i: Int) {
+        if (files.isEmpty()) { mp.setTitle(i); return }
+        if (i == fileIndex && startupDone) return
+        resumeTitle = i
+        resumeMs = 0
+        startupDone = false
+        start()
     }
 
     // ------------------------------------------------------------------ endings and errors
@@ -296,7 +339,7 @@ class PlayerActivity : AppCompatActivity() {
             startupDone = false
             start()
         } else {
-            mp.setTitle(title)
+            selectTitle(title)
             flash("Episode ${episodePos + 1} of ${episodes.size}")
         }
         return true
@@ -334,25 +377,25 @@ class PlayerActivity : AppCompatActivity() {
     private fun inDiscMenu(): Boolean {
         if (!withMenus) return false
         if (popupMode) return true
-        val titles = mp.getTitles() ?: return false
-        val cur = mp.getTitle()
+        val titles = titleList() ?: return false
+        val cur = currentTitle()
         return cur in titles.indices && titles[cur].isMenu()
     }
 
-    private fun isMenuTitle(t: Int): Boolean = mp.getTitles()?.getOrNull(t)?.isMenu() == true
+    private fun isMenuTitle(t: Int): Boolean = titleList()?.getOrNull(t)?.isMenu() == true
 
     private fun tick() {
         val menu = inDiscMenu()
         if (menu != lastMenuState) {
             lastMenuState = menu
-            Log.i(TAG, "Disc menu mode: $menu (title=${mp.getTitle()}, popup=$popupMode)")
+            Log.i(TAG, "Disc menu mode: $menu (title=${currentTitle()}, popup=$popupMode)")
             if (menu) setOsdVisible(false)
         }
         b.menuHint.visibility = if (menu && b.panel.visibility != View.VISIBLE) View.VISIBLE else View.GONE
         b.menuHint.text = if (popupMode) "Pop-up menu  ·  ◀ ▲ ▼ ▶ navigate  ·  OK select  ·  BACK close"
             else "Disc menu  ·  ◀ ▲ ▼ ▶ navigate  ·  OK select"
 
-        val t = mp.getTitle()
+        val t = currentTitle()
         val len = mp.getLength()
         if (t != lastTitle) { lastPlayTimeMs = 0; lastPlayLengthMs = 0 }
         if (t >= 0 && !isMenuTitle(t) && len > 0) { lastPlayTimeMs = mp.getTime(); lastPlayLengthMs = len }
@@ -396,8 +439,8 @@ class PlayerActivity : AppCompatActivity() {
         b.timeCurrent.text = formatTime(pendingSeek ?: time)
         b.timeTotal.text = if (len > 0) "-" + formatTime(len - (pendingSeek ?: time)) else ""
         b.clock.text = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
-        val titles = mp.getTitles()
-        val t = mp.getTitle()
+        val titles = titleList()
+        val t = currentTitle()
         val chapters = mp.getChapters(-1)
         val parts = mutableListOf<String>()
         if (episodes.isNotEmpty()) parts += "Episode ${episodePos + 1} of ${episodes.size}"
@@ -421,7 +464,7 @@ class PlayerActivity : AppCompatActivity() {
         val time = mp.getTime()
         if (len < 8 * 60_000 || time < 60_000) return    // not trailers or extras, and not the first minute
         if (time > len * 0.95) { store.clearResume(disc); return }
-        store.saveResume(disc, ResumePoint(mp.getTitle(), time, len, withMenus, now))
+        store.saveResume(disc, ResumePoint(currentTitle(), time, len, withMenus, now))
     }
 
     // ------------------------------------------------------------------ OSD
@@ -502,11 +545,11 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun openDiscMenu() {
         setOsdVisible(false)
-        val titles = mp.getTitles()
+        val titles = titleList()
         if (disc.type == DiscType.DVD) {
             val menu = titles?.indexOfFirst { it.isMenu() } ?: -1
             Log.i(TAG, "DVD menu -> title $menu")
-            if (menu >= 0) mp.setTitle(menu) else flash("This disc has no menu")
+            if (menu >= 0) selectTitle(menu) else flash("This disc has no menu")
         } else {
             // Blu-ray: the pop-up menu (shown over the film) is what the remote's MENU key does on a real player.
             Log.i(TAG, "BD pop-up menu toggle")
@@ -516,8 +559,8 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun goToTopMenu() {
-        val menu = mp.getTitles()?.indexOfFirst { it.isMenu() } ?: -1
-        if (menu >= 0) { popupMode = false; mp.setTitle(menu) } else flash("No top menu")
+        val menu = titleList()?.indexOfFirst { it.isMenu() } ?: -1
+        if (menu >= 0) { popupMode = false; selectTitle(menu) } else flash("No top menu")
     }
 
     private fun navigate(dir: Int) {
@@ -573,8 +616,8 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun showTitles() {
-        val titles = mp.getTitles() ?: emptyArray()
-        val cur = mp.getTitle()
+        val titles = titleList() ?: emptyList()
+        val cur = currentTitle()
         val main = titles.withIndex().filter { !it.value.isMenu() }.maxByOrNull { it.value.duration }?.index
         showPanel("Titles", titles.mapIndexed { i, t ->
             val label = when {
@@ -593,7 +636,7 @@ class PlayerActivity : AppCompatActivity() {
                 val ep = episodes.indexOf(i)
                 if (ep >= 0) episodePos = ep else episodes = IntArray(0)
                 titleSwitchAt = System.currentTimeMillis()
-                mp.setTitle(i)
+                selectTitle(i)
             }
         } + if (withMenus && disc.type != DiscType.DVD && titles.any { it.isMenu() })
             listOf(Option("Top menu") { goToTopMenu() }) else emptyList())
