@@ -592,16 +592,21 @@ class PlayerActivity : AppCompatActivity() {
         setOsdVisible(false)
         b.panelTitle.text = title
         b.panelList.adapter = PanelAdapter(options)
+        // Fade in place rather than slide in: over the video SurfaceView, Android only recounts which
+        // parts of the window draw when the layout changes, not when a view moves. A panel that slides
+        // in from off screen stays counted as "transparent", and the Bravia's compositor then skips it.
+        b.panel.animate().cancel()
+        b.panel.translationX = 0f
+        b.panel.alpha = 0f
         b.panel.visibility = View.VISIBLE
-        b.panel.translationX = dp(380).toFloat()
-        b.panel.animate().translationX(0f).setDuration(180).start()
+        b.panel.animate().alpha(1f).setDuration(150).start()
         val sel = options.indexOfFirst { it.selected }.coerceAtLeast(0)
         b.panelList.scrollToPosition(sel)
         b.panelList.post { b.panelList.findViewHolderForAdapterPosition(sel)?.itemView?.requestFocus() }
     }
 
     private fun hidePanel() {
-        b.panel.animate().translationX(dp(380).toFloat()).setDuration(150).withEndAction { b.panel.visibility = View.GONE }.start()
+        b.panel.animate().alpha(0f).setDuration(120).withEndAction { b.panel.visibility = View.GONE }.start()
     }
 
     private fun showAudio() {
