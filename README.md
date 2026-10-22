@@ -4,8 +4,10 @@ Plays MakeMKV **Backup**-mode folders (`BDMV/` for Blu-ray/UHD, `VIDEO_TS/` for 
 
 ## What works
 - **Library**: scans every USB volume (4 folder levels deep) for disc folders and `.iso` disc images. It reads the disc title and artwork from `BDMV/META`. You can add your own `poster.jpg` / `fanart.jpg` next to `BDMV`/`VIDEO_TS`, or `<name>.jpg` / `<name>-fanart.jpg` next to `<name>.iso`. Rows: *Continue watching*, *4K Ultra HD*, *Blu-ray*, *DVD*.
-- **ISO images**: DVD images play exactly like `VIDEO_TS` folders (menus included). The type comes from the image's ISO9660 directory. Images without one that are too big for a DVD count as Blu-ray, assumed to have Java menus (they play the main feature).
-- **DVD**: full menus through libdvdnav (`dvd://`). *Main feature* jumps straight to the longest title and skips the menus and trailers.
+- **ISO images**: identified exactly like folders, by looking inside them (UDF, including the UDF 2.50 metadata partition Blu-rays use, or ISO9660): `BDMV/index.bdmv` and its version (Blu-ray or UHD), `BDMV/JAR`/`BDJO` for Java menus, the disc title and artwork from `BDMV/META`, or `VIDEO_TS/VIDEO_TS.IFO` for DVDs. DVD images play with their menus like `VIDEO_TS` folders. libVLC hasn't been tried on a real Blu-ray image yet.
+- **TV discs**: the first time a disc page opens, the app reads the disc's titles (about a second, then cached). Several titles of similar length are episodes: the page offers *Play all episodes* and *Select episode*, and the next episode starts when one ends. Blu-ray episodes are put in playlist order, because libVLC's title order is just the file system's.
+- **Damaged or incomplete discs**: if a disc can't be opened, or playback stops well before the end of the title, a message says so and OK goes back to the library.
+- **DVD**: full menus through libdvdnav (`dvd://`). *Main video* jumps straight to the longest title and skips the menus and trailers.
 - **Blu-ray with HDMV menus**: full menus and pop-up menus through libbluray.
 - **Blu-ray with Java (BD-J) menus**: Android has no BD-J runtime, so these discs play the longest title. Titles, chapters, audio and subtitles are in the player's own menu. The app detects these discs (`BDMV/JAR`, `BDMV/BDJO`) and labels them `JAVA MENUS`.
 - **4K/HDR**: hardware HEVC decoding through MediaCodec straight to a SurfaceView, so the TV gets the HDR10 signal. Refresh-rate matching (23.976/24/25/50 Hz) is on by default.
@@ -30,6 +32,8 @@ tools/dev.sh connect <TV-IP>   # TV: Developer options → USB debugging on
 tools/dev.sh deploy            # build, install, launch
 tools/dev.sh logs              # app + libVLC log
 ```
+
+Unit tests: `./gradlew testDebugUnitTest`. To also check the disc readers against real backups, name them: `BDP_TEST_DISCS="/Volumes/MOVIES/Movies/TANGLED.iso:/path/to/BD.iso" ./gradlew testDebugUnitTest`.
 
 ### Emulator
 `tools/setup.sh` also creates an Android TV emulator (`bdp_tv`, Android 12 arm64, 64 GB storage):

@@ -153,9 +153,10 @@ class MainActivity : AppCompatActivity() {
         heroJob?.cancel()
         heroJob = lifecycleScope.launch {
             if (!immediate) delay(120) // don't thrash while scrolling fast
-            fillBadges(b.heroBadges, disc)
+            val episodes = store.episodes(disc)
+            fillBadges(b.heroBadges, disc, episodes.size)
             b.heroTitle.text = disc.title
-            b.heroSubtitle.text = describe(disc, store.resume(disc))
+            b.heroSubtitle.text = describe(disc, store.resume(disc), episodes)
             Images.load(lifecycleScope, b.backdrop, disc.backdropPath, 1280) { android.graphics.drawable.ColorDrawable(0) }
         }
     }

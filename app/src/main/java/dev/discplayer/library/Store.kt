@@ -43,6 +43,26 @@ class Store(context: Context) {
 
     fun clearResume(disc: Disc) = prefs.edit().remove("resume:" + disc.id).apply()
 
+    // ---- disc titles (from TitleProbe; keyed by the disc's modification time so a replaced backup is probed again) ----
+    private fun titlesKey(disc: Disc) = "titles:" + disc.id + "@" + java.io.File(disc.path).lastModified()
+
+    fun titles(disc: Disc): List<DiscTitle>? {
+        val raw = prefs.getString(titlesKey(disc), null) ?: return null
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i -> arr.getJSONObject(i).let { DiscTitle(it.getInt("i"), it.getLong("ms"), it.getBoolean("menu"), it.optInt("pl", -1)) } }
+        } catch (_: Exception) { null }
+    }
+
+    fun saveTitles(disc: Disc, titles: List<DiscTitle>) {
+        val arr = JSONArray()
+        titles.forEach { arr.put(JSONObject().put("i", it.index).put("ms", it.durationMs).put("menu", it.isMenu).put("pl", it.playlist)) }
+        prefs.edit().putString(titlesKey(disc), arr.toString()).apply()
+    }
+
+    /** libVLC title indices of the episodes, if this is a TV disc whose titles are known. */
+    fun episodes(disc: Disc): List<Int> = titles(disc)?.let { Episodes.detect(it) } ?: emptyList()
+
     // ---- library cache (instant start-up before the rescan finishes) ----
     fun cachedLibrary(): List<Disc> {
         val raw = prefs.getString("library", null) ?: return emptyList()

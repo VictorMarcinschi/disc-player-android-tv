@@ -1,5 +1,6 @@
 package dev.discplayer.library
 
+import android.net.Uri
 import java.io.File
 
 enum class DiscType(val label: String) {
@@ -24,12 +25,13 @@ data class Disc(
 ) {
     val id: String get() = path
 
-    /** libVLC MRL. bluray:// and dvd:// open the disc structure with menu support. */
+    /**
+     * libVLC MRL. bluray:// and dvd:// open the disc structure (folder or .iso) with menu support.
+     * DVDs always go through dvdnav: dvdsimple:// never reports title lengths. The path is
+     * percent-encoded (spaces, '#', '?' in names); VLC decodes it again.
+     */
     val mrl: String
-        get() = when (type) {
-            DiscType.DVD -> "dvd://" + File(path).absolutePath
-            else -> "bluray://" + File(path).absolutePath
-        }
+        get() = (if (type == DiscType.DVD) "dvd://" else "bluray://") + Uri.encode(File(path).absolutePath, "/")
 
     val supportsMenus: Boolean get() = type == DiscType.DVD || !hasJavaMenus
 }

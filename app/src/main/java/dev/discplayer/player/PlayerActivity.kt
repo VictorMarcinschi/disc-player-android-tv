@@ -1,5 +1,6 @@
 package dev.discplayer.player
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -11,6 +12,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -24,6 +26,7 @@ import dev.discplayer.library.DiscType
 import dev.discplayer.library.ResumePoint
 import dev.discplayer.library.Store
 import dev.discplayer.ui.dp
+import dev.discplayer.ui.MainActivity
 import dev.discplayer.ui.formatTime
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
@@ -41,6 +44,10 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_TITLE = "title"
         const val EXTRA_TIME = "time"
+        /** libVLC title indices of a TV disc's episodes: when one ends, the next one starts. */
+        const val EXTRA_EPISODES = "episodes"
+        /** Position in [EXTRA_EPISODES] to start at. */
+        const val EXTRA_EPISODE = "episode"
         const val MODE_MENUS = "menus"
         const val MODE_FEATURE = "feature"
         // libvlc_navigate_popup in the C API; the Java binding has no constant for it.
@@ -66,6 +73,12 @@ class PlayerActivity : AppCompatActivity() {
     private var seekStep = 10_000L
     private var lastTitle = -2
     private var matchedFps = 0f
+    private var episodes = IntArray(0)
+    private var episodePos = 0
+    private var titleSwitchAt = 0L       // when we last changed title ourselves (libVLC reports the old one briefly)
+    private var lastPlayTimeMs = 0L      // where the current (non-menu) title was at the last tick,
+    private var lastPlayLengthMs = 0L    // to tell a normal ending from a damaged disc
+    private var errorShown = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val hideOsd = Runnable { setOsdVisible(false) }
@@ -89,6 +102,9 @@ class PlayerActivity : AppCompatActivity() {
         withMenus = intent.getStringExtra(EXTRA_MODE) != MODE_FEATURE && disc.supportsMenus
         resumeTitle = intent.getIntExtra(EXTRA_TITLE, -1)
         resumeMs = intent.getLongExtra(EXTRA_TIME, 0)
+        episodes = intent.getIntArrayExtra(EXTRA_EPISODES) ?: IntArray(0)
+        episodePos = intent.getIntExtra(EXTRA_EPISODE, 0).coerceIn(0, maxOf(episodes.size - 1, 0))
+        if (episodes.isNotEmpty() && resumeTitle < 0) resumeTitle = episodes[episodePos]
 
         val options = arrayListOf(
             if (store.verboseLogging || BuildConfig.DEBUG) "-vv" else "-v",
@@ -97,7 +113,7 @@ class PlayerActivity : AppCompatActivity() {
             "--deinterlace=-1",
             "--deinterlace-mode=blend",
         )
-        Log.i(TAG, "Opening ${disc.mrl} menus=$withMenus resume=$resumeTitle@$resumeMs options=$options")
+        Log.i(TAG, "Opening ${disc.mrl} menus=$withMenus resume=$resumeTitle@$resumeMs episodes=${episodes.toList()} options=$options")
         libVLC = LibVLC(this, options)
         mp = MediaPlayer(libVLC)
         mp.attachViews(b.video, null, true, false)
@@ -111,19 +127,15 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun start() {
-        // DVDs always go through dvdnav: dvdsimple:// never reports title lengths, so the main
-        // feature can't be found. Without menus we jump straight to that title instead.
-        val scheme = if (disc.type == DiscType.DVD) "dvd" else "bluray"
-        // Percent-encode the path (spaces, '#', '?' etc. in folder names); VLC decodes it again.
-        val mrl = scheme + "://" + Uri.encode(File(disc.path).absolutePath, "/")
-        Log.i(TAG, "MRL $mrl")
-        val media = Media(libVLC, Uri.parse(mrl))
+        // Without menus we jump straight to the main video's title once titles are known.
+        val media = Media(libVLC, Uri.parse(disc.mrl))
         media.setHWDecoderEnabled(true, false)
         if (disc.type != DiscType.DVD) media.addOption(if (withMenus) ":bluray-menu" else ":no-bluray-menu")
         mp.setMedia(media)
         media.release()
         b.spinner.visibility = View.VISIBLE
         mp.play()
+        handler.removeCallbacks(ticker)
         handler.post(ticker)
     }
 
@@ -156,7 +168,6 @@ class PlayerActivity : AppCompatActivity() {
             MediaPlayer.Event.Playing -> {
                 Log.i(TAG, "Playing")
                 b.spinner.visibility = View.GONE
-                b.error.visibility = View.GONE
                 applyStartup()
             }
             MediaPlayer.Event.Vout -> {
@@ -170,26 +181,15 @@ class PlayerActivity : AppCompatActivity() {
                 matchRefreshRate()
             }
             MediaPlayer.Event.LengthChanged -> b.seek.lengthMs = e.lengthChanged
-            MediaPlayer.Event.EndReached -> {
-                Log.i(TAG, "EndReached")
-                store.clearResume(disc)
-                finish()
-            }
+            MediaPlayer.Event.EndReached -> onEnded()
             MediaPlayer.Event.EncounteredError -> {
                 Log.e(TAG, "EncounteredError for ${disc.mrl}")
-                b.spinner.visibility = View.GONE
-                b.error.visibility = View.VISIBLE
-                b.errorBody.text = buildString {
-                    append("The player couldn't open this disc.\n\n")
-                    if (withMenus && disc.type != DiscType.DVD)
-                        append("Try \"Main feature\" from the disc page — it skips the disc menus.\n\n")
-                    append(disc.path)
-                }
+                showError()
             }
         }
     }
 
-    /** Once titles are known: resume position, or pick the main feature when menus are off. */
+    /** Once titles are known: resume position (or episode), or pick the main video when menus are off. */
     private fun applyStartup() {
         if (startupDone) return
         val titles = mp.getTitles() ?: return
@@ -200,14 +200,19 @@ class PlayerActivity : AppCompatActivity() {
         Log.i(TAG, "Titles: " + titles.mapIndexed { i, t -> "$i:${t.name ?: "-"}:${formatTime(t.duration)}${if (t.isMenu()) ":MENU" else ""}" }.joinToString())
         if (resumeTitle >= 0 && resumeTitle < titles.size) {
             if (mp.getTitle() != resumeTitle) mp.setTitle(resumeTitle)
-            handler.postDelayed({ mp.setTime(resumeMs) }, 400)
-            flash("Resuming at ${formatTime(resumeMs)}")
+            titleSwitchAt = System.currentTimeMillis()
+            if (resumeMs > 0) {
+                handler.postDelayed({ mp.setTime(resumeMs) }, 400)
+                flash("Resuming at ${formatTime(resumeMs)}")
+            } else if (episodes.size > 1) {
+                flash("Episode ${episodePos + 1} of ${episodes.size}")
+            }
             return
         }
         if (!withMenus) {
             val main = titles.withIndex().filter { !it.value.isMenu() }.maxByOrNull { it.value.duration }?.index ?: return
             if (mp.getTitle() != main) {
-                Log.i(TAG, "Selecting main feature title $main")
+                Log.i(TAG, "Selecting main video title $main")
                 mp.setTitle(main)
             }
         }
@@ -225,7 +230,8 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun matchRefreshRate() {
-        if (!store.matchFrameRate || inDiscMenu()) return
+        // Never for menus: a DVD's menus can be NTSC while the episodes are PAL, and every switch blanks the TV.
+        if (!store.matchFrameRate || inDiscMenu() || isMenuTitle(mp.getTitle())) return
         val fps = videoFps() ?: return
         if (fps == matchedFps) return
         matchedFps = fps
@@ -255,6 +261,71 @@ class PlayerActivity : AppCompatActivity() {
         return "${vt.codec}$size ${fps}fps"
     }
 
+    // ------------------------------------------------------------------ endings and errors
+
+    /**
+     * libVLC also reports "end reached" when a damaged or incomplete disc can't be read any
+     * further, so only an ending close to the end of the title counts as the video finishing.
+     */
+    private fun onEnded() {
+        if (errorShown) return
+        val nearEnd = lastPlayLengthMs > 0 && lastPlayLengthMs - lastPlayTimeMs < maxOf(90_000L, lastPlayLengthMs / 20)
+        Log.i(TAG, "EndReached at ${formatTime(lastPlayTimeMs)} of ${formatTime(lastPlayLengthMs)} nearEnd=$nearEnd")
+        if (!nearEnd) { showError(); return }
+        if (episodes.isNotEmpty() && nextEpisode(restart = true)) return
+        store.clearResume(disc)
+        finish()
+    }
+
+    /** Goes on to the next episode; false after the last one. [restart] after libVLC has stopped (Blu-ray). */
+    private fun nextEpisode(restart: Boolean): Boolean {
+        if (episodePos + 1 >= episodes.size) return false
+        episodePos++
+        val title = episodes[episodePos]
+        Log.i(TAG, "Next episode ${episodePos + 1}/${episodes.size} -> title $title")
+        // Remember the new episode right away, so leaving in its first minute still resumes here.
+        store.saveResume(disc, ResumePoint(title, 0, 0, false, System.currentTimeMillis()))
+        lastPlayTimeMs = 0; lastPlayLengthMs = 0
+        titleSwitchAt = System.currentTimeMillis()
+        if (restart) {
+            resumeTitle = title
+            resumeMs = 0
+            startupDone = false
+            start()
+        } else {
+            mp.setTitle(title)
+            flash("Episode ${episodePos + 1} of ${episodes.size}")
+        }
+        return true
+    }
+
+    private fun showError() {
+        if (errorShown || isFinishing) return
+        errorShown = true
+        handler.removeCallbacks(ticker)
+        b.spinner.visibility = View.GONE
+        b.menuHint.visibility = View.GONE
+        setOsdVisible(false)
+        mp.stop()
+        AlertDialog.Builder(this)
+            .setTitle("Can't play this disc")
+            .setMessage("The video on this disc is damaged or incomplete, so it can't be played.")
+            .setPositiveButton("Back to library") { _, _ -> backToLibrary() }
+            .setOnCancelListener { backToLibrary() }
+            .create()
+            .apply {
+                // Focus the button, so the first OK on the remote acts on it.
+                setOnShowListener { getButton(AlertDialog.BUTTON_POSITIVE)?.requestFocus() }
+                show()
+            }
+    }
+
+    private fun backToLibrary() {
+        startActivity(Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        finish()
+    }
+
     // ------------------------------------------------------------------ periodic UI update
 
     private fun inDiscMenu(): Boolean {
@@ -279,7 +350,24 @@ class PlayerActivity : AppCompatActivity() {
             else "Disc menu  ·  ◀ ▲ ▼ ▶ navigate  ·  OK select"
 
         val t = mp.getTitle()
-        if (!withMenus && startupDone && disc.type == DiscType.DVD && isMenuTitle(t)) {
+        val len = mp.getLength()
+        if (t != lastTitle) { lastPlayTimeMs = 0; lastPlayLengthMs = 0 }
+        if (t >= 0 && !isMenuTitle(t) && len > 0) { lastPlayTimeMs = mp.getTime(); lastPlayLengthMs = len }
+        if (episodes.isNotEmpty() && startupDone && t >= 0 && t != episodes[episodePos] &&
+            System.currentTimeMillis() - titleSwitchAt > 3000) {
+            // The disc moved on from the episode (DVDs go to their menu or the next title by themselves).
+            val i = episodes.indexOf(t)
+            if (i >= 0) {
+                Log.i(TAG, "Disc went on to episode ${i + 1} (title $t)")
+                episodePos = i
+            } else if (!nextEpisode(restart = false)) {
+                Log.i(TAG, "Last episode done")
+                store.clearResume(disc)
+                finish()
+                return
+            }
+        }
+        if (!withMenus && startupDone && disc.type == DiscType.DVD && isMenuTitle(t) && episodes.isEmpty()) {
             // The disc's own program went back to its menu (after the credits): treat it as the end.
             Log.i(TAG, "DVD returned to its menu with menus off -> finishing")
             store.clearResume(disc)
@@ -309,7 +397,8 @@ class PlayerActivity : AppCompatActivity() {
         val t = mp.getTitle()
         val chapters = mp.getChapters(-1)
         val parts = mutableListOf<String>()
-        if (titles != null && titles.size > 1 && t >= 0) parts += "Title ${t + 1} of ${titles.size}"
+        if (episodes.isNotEmpty()) parts += "Episode ${episodePos + 1} of ${episodes.size}"
+        else if (titles != null && titles.size > 1 && t >= 0) parts += "Title ${t + 1} of ${titles.size}"
         if (chapters != null && chapters.size > 1) parts += "Chapter ${mp.getChapter() + 1} of ${chapters.size}"
         if (len > 0) parts += "Ends at " + DateFormat.getTimeInstance(DateFormat.SHORT)
             .format(Date(System.currentTimeMillis() + (len - time)))
@@ -320,14 +409,14 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun saveResume(force: Boolean = false) {
-        if (!::mp.isInitialized || !startupDone) return
+        if (!::mp.isInitialized || !startupDone || errorShown) return
         val now = System.currentTimeMillis()
         if (!force && now - lastSave < 10_000) return
         lastSave = now
         if (inDiscMenu()) return
         val len = mp.getLength()
         val time = mp.getTime()
-        if (len < 10 * 60_000 || time < 60_000) return   // not trailers or extras, and not the first minute
+        if (len < 8 * 60_000 || time < 60_000) return    // not trailers or extras, and not the first minute
         if (time > len * 0.95) { store.clearResume(disc); return }
         store.saveResume(disc, ResumePoint(mp.getTitle(), time, len, withMenus, now))
     }
@@ -491,10 +580,16 @@ class PlayerActivity : AppCompatActivity() {
             }
             val sub = buildString {
                 if (t.duration > 0) append(formatTime(t.duration))
-                if (i == main) append("   ·   Main feature")
+                if (i == main) append("   ·   Main video")
+                val ep = episodes.indexOf(i)
+                if (ep >= 0) append("   ·   Episode ${ep + 1}")
             }.ifEmpty { null }
             Option(label, sub, i == cur) {
                 popupMode = false
+                // Picking an episode carries on from there; anything else (extras) leaves "play all".
+                val ep = episodes.indexOf(i)
+                if (ep >= 0) episodePos = ep else episodes = IntArray(0)
+                titleSwitchAt = System.currentTimeMillis()
                 mp.setTitle(i)
             }
         } + if (withMenus && disc.type != DiscType.DVD && titles.any { it.isMenu() })

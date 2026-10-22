@@ -38,7 +38,11 @@ object DiscScanner {
         return result.values.toList()
     }
 
+    /** Artwork extracted from disc images (BDMV/META inside an .iso can't be shown in place). */
+    private var artDir: File? = null
+
     fun scanAll(context: Context): List<Disc> {
+        artDir = File(context.filesDir, "art").apply { mkdirs() }
         val discs = mutableListOf<Disc>()
         for ((name, root) in volumes(context)) {
             val before = discs.size
@@ -55,7 +59,7 @@ object DiscScanner {
         for (c in children) {
             if (c.name.startsWith(".") || c.name.startsWith("$")) continue   // also skips macOS "._" sidecars
             if (c.isFile) {
-                if (c.name.endsWith(".iso", true)) identifyIso(c, volume)?.let { out += it }
+                if (c.name.endsWith(".iso", true)) identify(c, volume)?.let { out += it }
                 continue
             }
             if (c.name.equals("System Volume Information", true) || c.name.equals("LOST.DIR", true)) continue
@@ -63,81 +67,64 @@ object DiscScanner {
         }
     }
 
-    /** Returns a Disc if [dir] is the root of a disc backup, or a disc image (.iso). */
-    fun identify(dir: File, volume: String = ""): Disc? {
-        if (dir.isFile) return identifyIso(dir, volume)
-        val bdmv = child(dir, "BDMV")
-        val index = bdmv?.let { child(it, "index.bdmv") }
-        if (bdmv != null && index != null) {
-            val uhd = readIndexVersion(index) == "0300"
-            val jar = child(bdmv, "JAR")
-            val bdjo = child(bdmv, "BDJO")
-            val hasJava = (jar?.list()?.isNotEmpty() == true) || (bdjo?.list()?.isNotEmpty() == true)
-            val metaTitle = readBdmtTitle(bdmv)
-            val cover = userImage(dir, "poster", "cover", "folder") ?: largestMetaImage(bdmv)
+    /**
+     * Returns a Disc if [target] is the root folder of a disc backup or a disc image (.iso).
+     * Both are judged by the disc's own structure: BDMV/index.bdmv (its version tells UHD from
+     * Blu-ray, BDMV/JAR or BDMV/BDJO mean Java menus) or VIDEO_TS/VIDEO_TS.IFO.
+     */
+    fun identify(target: File, volume: String = ""): Disc? = try {
+        DiscFs.open(target)?.use { fs -> identify(fs, target, volume) }
+    } catch (t: Throwable) {
+        Log.w(TAG, "Can't read $target", t)
+        null
+    }
+
+    private fun identify(fs: DiscFs, target: File, volume: String): Disc? {
+        val isImage = target.isFile
+        val userCover = if (isImage) siblingImage(target, "", "-poster", "-cover") ?: userImage(target.parentFile, "poster", "cover", "folder")
+            else userImage(target, "poster", "cover", "folder")
+        val userBackdrop = if (isImage) siblingImage(target, "-fanart", "-backdrop") else userImage(target, "fanart", "backdrop", "background")
+        val name = if (isImage) imageTitle(target) else prettify(target.name)
+
+        val index = fs.read("BDMV/index.bdmv", 8)
+        if (index != null) {
+            // "INDX" + version: 0100/0200 = Blu-ray, 0300 = UHD Blu-ray.
+            val version = if (index.size == 8 && String(index, 0, 4, Charsets.US_ASCII) == "INDX") String(index, 4, 4, Charsets.US_ASCII) else null
+            val hasJava = fs.list("BDMV/JAR")?.isNotEmpty() == true || fs.list("BDMV/BDJO")?.isNotEmpty() == true
+            val metaTitle = readBdmtTitle(fs)
+            val cover = userCover ?: metaImage(fs, target)
             return Disc(
-                path = dir.absolutePath,
-                title = metaTitle?.let { if (it.any(Char::isLowerCase)) it else prettify(it) } ?: prettify(dir.name),
-                type = if (uhd) DiscType.UHD else DiscType.BLURAY,
+                path = target.absolutePath,
+                title = metaTitle?.let { if (it.any(Char::isLowerCase)) it else prettify(it) } ?: name,
+                type = if (version == "0300") DiscType.UHD else DiscType.BLURAY,
                 hasJavaMenus = hasJava,
                 coverPath = cover,
-                backdropPath = userImage(dir, "fanart", "backdrop", "background") ?: cover,
+                backdropPath = userBackdrop ?: cover,
                 volumeName = volume,
-            )
+            ).also { if (isImage) Log.d(TAG, "Image ${target.name} -> ${it.type} java=$hasJava") }
         }
-        val videoTs = child(dir, "VIDEO_TS")
-        if (videoTs != null && child(videoTs, "VIDEO_TS.IFO") != null) {
-            val cover = userImage(dir, "poster", "cover", "folder")
+        if (fs.exists("VIDEO_TS/VIDEO_TS.IFO")) {
             return Disc(
-                path = dir.absolutePath,
-                title = prettify(dir.name),
+                path = target.absolutePath,
+                title = name,
                 type = DiscType.DVD,
                 hasJavaMenus = false,
-                coverPath = cover,
-                backdropPath = userImage(dir, "fanart", "backdrop", "background") ?: cover,
+                coverPath = userCover,
+                backdropPath = userBackdrop ?: userCover,
                 volumeName = volume,
-            )
+            ).also { if (isImage) Log.d(TAG, "Image ${target.name} -> DVD") }
         }
+        if (isImage) Log.i(TAG, "Not a disc image: $target (root=${fs.list("")?.map { it.name }})")
         return null
     }
 
-    /**
-     * A disc image. libVLC opens these directly (dvd:// and bluray:// read ISO files).
-     * The type comes from the ISO9660 root directory; Blu-ray images are often UDF-only,
-     * so an image without a VIDEO_TS entry that is too big for a DVD counts as a Blu-ray.
-     */
-    private fun identifyIso(iso: File, volume: String): Disc? {
-        val root = try { iso9660RootNames(iso) } catch (t: Throwable) { Log.w(TAG, "Can't read $iso", t); null } ?: emptySet()
-        val type = when {
-            "VIDEO_TS" in root -> DiscType.DVD
-            "BDMV" in root || iso.length() > 9_500_000_000L -> if (iso.length() > 52_000_000_000L) DiscType.UHD else DiscType.BLURAY
-            else -> { Log.i(TAG, "Not a disc image: $iso (root=$root)"); return null }
-        }
-        val base = iso.nameWithoutExtension
-        val cover = siblingImage(iso, "", "-poster", "-cover") ?: userImage(iso.parentFile!!, "poster", "cover", "folder")
-        return Disc(
-            path = iso.absolutePath,
-            title = isoTitle(iso),
-            type = type,
-            // Without reading UDF we can't see BDMV/JAR; most commercial Blu-rays use Java menus.
-            hasJavaMenus = type != DiscType.DVD,
-            coverPath = cover,
-            backdropPath = siblingImage(iso, "-fanart", "-backdrop") ?: cover,
-            volumeName = volume,
-        ).also { Log.d(TAG, "ISO $base -> $type") }
-    }
-
     /** "Season 1/Disc1.iso" -> "Season 1 Disc1"; "BRAVE.iso" -> "Brave". */
-    private fun isoTitle(iso: File): String {
+    private fun imageTitle(iso: File): String {
         val base = iso.nameWithoutExtension
         val generic = Regex("(?i)(disc|disk|d|dvd|bd)[ _-]?\\d+|video_ts|image|movie")
         return if (generic.matches(base) && iso.parentFile != null) prettify(iso.parentFile!!.name) + " " + prettify(base)
         else prettify(base)
     }
-
-    /** Names of the entries in an ISO9660 image's root directory. */
-    private fun iso9660RootNames(iso: File): Set<String>? =
-        Iso9660(iso).use { if (it.isValid) it.list().map { e -> e.name }.toSet() else null }
 
     /**
      * Frame rate per libVLC DVD title (0 = menus): 25 fps for PAL, 29.97 for NTSC, read from the
@@ -145,43 +132,30 @@ object DiscScanner {
      * not at all, and refresh-rate matching needs it. Menus can differ from the film, so this goes
      * through the title table (TT_SRPT) instead of trusting VIDEO_TS.IFO alone.
      */
-    fun dvdFrameRates(path: String): Map<Int, Float> = try { readDvdFrameRates(File(path)) }
-        catch (t: Throwable) { Log.w(TAG, "Can't read DVD video attributes for $path", t); emptyMap() }
+    fun dvdFrameRates(path: String): Map<Int, Float> = try {
+        DiscFs.open(File(path))?.use { readDvdFrameRates(it) } ?: emptyMap()
+    } catch (t: Throwable) { Log.w(TAG, "Can't read DVD video attributes for $path", t); emptyMap() }
 
-    private fun readDvdFrameRates(f: File): Map<Int, Float> {
-        val iso = if (f.isFile) Iso9660(f) else null
-        try {
-            fun ifo(name: String, max: Int): ByteArray? =
-                if (iso != null) iso.readFile("VIDEO_TS/$name", max)
-                else child(f, "VIDEO_TS")?.let { child(it, name) }?.inputStream()?.use { s ->
-                    val b = ByteArray(max); var n = 0
-                    while (n < max) { val r = s.read(b, n, max - n); if (r < 0) break; n += r }
-                    b.copyOf(n)
+    private fun readDvdFrameRates(fs: DiscFs): Map<Int, Float> {
+        fun rate(attr: Int) = when ((attr shr 4) and 3) { 0 -> 30000f / 1001f; 1 -> 25f; else -> null }
+        val vmg = fs.read("VIDEO_TS/VIDEO_TS.IFO", 256 * 1024)
+        if (vmg == null || vmg.size < 0x102 || String(vmg, 0, 12, Charsets.US_ASCII) != "DVDVIDEO-VMG") return emptyMap()
+        val out = mutableMapOf<Int, Float>()
+        rate(vmg[0x100].toInt())?.let { out[0] = it }
+        val tt = be32(vmg, 0xC4) * 2048
+        if (tt > 0 && tt + 8 <= vmg.size) {
+            val vtsRates = mutableMapOf<Int, Float?>()
+            for (i in 0 until be16(vmg, tt)) {
+                val e = tt + 8 + i * 12
+                if (e + 12 > vmg.size) break
+                val vtsn = vmg[e + 6].toInt() and 0xFF
+                val r = vtsRates.getOrPut(vtsn) {
+                    fs.read("VIDEO_TS/VTS_%02d_0.IFO".format(vtsn), 0x202)?.takeIf { it.size >= 0x202 }?.let { rate(it[0x200].toInt()) }
                 }
-            fun rate(attr: Int) = when ((attr shr 4) and 3) { 0 -> 30000f / 1001f; 1 -> 25f; else -> null }
-            fun be32(b: ByteArray, o: Int) = ((b[o].toInt() and 0xFF) shl 24) or ((b[o + 1].toInt() and 0xFF) shl 16) or
-                ((b[o + 2].toInt() and 0xFF) shl 8) or (b[o + 3].toInt() and 0xFF)
-
-            val vmg = ifo("VIDEO_TS.IFO", 256 * 1024)
-            if (vmg == null || vmg.size < 0x102 || String(vmg, 0, 12, Charsets.US_ASCII) != "DVDVIDEO-VMG") return emptyMap()
-            val out = mutableMapOf<Int, Float>()
-            rate(vmg[0x100].toInt())?.let { out[0] = it }
-            val tt = be32(vmg, 0xC4) * 2048
-            if (tt > 0 && tt + 8 <= vmg.size) {
-                val count = ((vmg[tt].toInt() and 0xFF) shl 8) or (vmg[tt + 1].toInt() and 0xFF)
-                val vtsRates = mutableMapOf<Int, Float?>()
-                for (i in 0 until count) {
-                    val e = tt + 8 + i * 12
-                    if (e + 12 > vmg.size) break
-                    val vtsn = vmg[e + 6].toInt() and 0xFF
-                    val r = vtsRates.getOrPut(vtsn) {
-                        ifo("VTS_%02d_0.IFO".format(vtsn), 0x202)?.takeIf { it.size >= 0x202 }?.let { rate(it[0x200].toInt()) }
-                    }
-                    if (r != null) out[i + 1] = r
-                }
+                if (r != null) out[i + 1] = r
             }
-            return out
-        } finally { iso?.close() }
+        }
+        return out
     }
 
     /** Kodi-style artwork next to an image: Brave.jpg, Brave-poster.jpg, Brave-fanart.jpg. */
@@ -194,28 +168,12 @@ object DiscScanner {
         return null
     }
 
-    private fun child(dir: File, name: String): File? {
-        val exact = File(dir, name)
-        if (exact.exists()) return exact
-        return dir.listFiles()?.firstOrNull { it.name.equals(name, ignoreCase = true) }
-    }
-
-    /** index.bdmv starts with "INDX" + 4-char version: 0100/0200 = Blu-ray, 0300 = UHD Blu-ray. */
-    private fun readIndexVersion(index: File): String? = try {
-        index.inputStream().use { s ->
-            val b = ByteArray(8)
-            if (s.read(b) == 8 && String(b, 0, 4, Charsets.US_ASCII) == "INDX") String(b, 4, 4, Charsets.US_ASCII) else null
-        }
-    } catch (t: Throwable) { null }
-
     /** Many Blu-rays carry a disc title in BDMV/META/DL/bdmt_<lang>.xml. */
-    private fun readBdmtTitle(bdmv: File): String? {
-        val dl = child(bdmv, "META")?.let { child(it, "DL") } ?: return null
-        val files = dl.listFiles { f -> f.name.startsWith("bdmt_", true) && f.name.endsWith(".xml", true) } ?: return null
-        val preferred = files.sortedBy { if (it.name.contains("eng", true)) 0 else 1 }
-        for (f in preferred) {
+    private fun readBdmtTitle(fs: DiscFs): String? {
+        val files = fs.list("BDMV/META/DL")?.filter { it.name.startsWith("bdmt_", true) && it.name.endsWith(".xml", true) } ?: return null
+        for (f in files.sortedBy { if (it.name.contains("eng", true)) 0 else 1 }) {
             try {
-                val text = f.readText()
+                val text = String(fs.read("BDMV/META/DL/${f.name}", 64 * 1024) ?: continue, Charsets.UTF_8)
                 val m = Regex("<di:name>\\s*(.*?)\\s*</di:name>", RegexOption.DOT_MATCHES_ALL).find(text)
                 val name = m?.groupValues?.get(1)?.trim()
                 if (!name.isNullOrBlank()) return unescapeXml(name)
@@ -224,14 +182,24 @@ object DiscScanner {
         return null
     }
 
-    private fun largestMetaImage(bdmv: File): String? {
-        val dl = child(bdmv, "META")?.let { child(it, "DL") } ?: return null
-        return dl.listFiles { f -> f.name.endsWith(".jpg", true) || f.name.endsWith(".png", true) }
-            ?.maxByOrNull { it.length() }?.absolutePath
+    /** The largest image in BDMV/META/DL (the disc's own artwork). Copied out of images so it can be shown. */
+    private fun metaImage(fs: DiscFs, target: File): String? {
+        val best = fs.list("BDMV/META/DL")
+            ?.filter { !it.name.startsWith(".") && (it.name.endsWith(".jpg", true) || it.name.endsWith(".png", true)) }
+            ?.maxByOrNull { it.size } ?: return null
+        val path = "BDMV/META/DL/${best.name}"
+        if (fs is FolderFs) return fs.file(path)?.absolutePath
+        val dir = artDir ?: return null
+        val out = File(dir, "%08x-%s".format(target.absolutePath.hashCode(), best.name))
+        if (!out.exists() || out.length() != best.size) {
+            val bytes = fs.read(path, 8 shl 20) ?: return null
+            out.writeBytes(bytes)
+        }
+        return out.absolutePath
     }
 
-    private fun userImage(dir: File, vararg bases: String): String? {
-        val files = dir.listFiles() ?: return null
+    private fun userImage(dir: File?, vararg bases: String): String? {
+        val files = dir?.listFiles() ?: return null
         for (b in bases) {
             files.firstOrNull { f ->
                 val n = f.name.lowercase()

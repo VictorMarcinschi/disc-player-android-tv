@@ -44,6 +44,9 @@ android {
         disable += listOf("ExpiredTargetSdkVersion", "OldTargetApi")
         abortOnError = false
     }
+    testOptions {
+        unitTests.all { it.testLogging { showStandardStreams = true } }
+    }
     packaging {
         jniLibs { useLegacyPackaging = true }
     }
@@ -56,4 +59,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+    testImplementation("junit:junit:4.13.2")
 }
