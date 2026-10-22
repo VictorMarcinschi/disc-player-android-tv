@@ -112,6 +112,9 @@ class PlayerActivity : AppCompatActivity() {
             if (store.audioPassthrough) "--spdif" else "--no-spdif",
             "--deinterlace=-1",
             "--deinterlace-mode=blend",
+            // Disc subtitles (DVD, PGS) are bitmaps; the text renderer is only for text subtitles and
+            // its font scan took 36 s before the first frame on the Bravia.
+            "--text-renderer=none",
         )
         Log.i(TAG, "Opening ${disc.mrl} menus=$withMenus resume=$resumeTitle@$resumeMs episodes=${episodes.toList()} options=$options")
         libVLC = LibVLC(this, options)

@@ -44,7 +44,7 @@ object TitleProbe {
                 }
                 t
             }
-            Log.i(TAG, "${disc.title}: " + (titles?.mapIndexed { i, t -> "$i:${t.duration / 1000}s${if (t.isMenu) ":menu" else ""}" }?.joinToString() ?: "timed out"))
+            Log.i(TAG, "${disc.title}: " + (titles?.mapIndexed { i, t -> "$i:${t.duration}ms${if (t.isMenu) ":menu" else ""}" }?.joinToString() ?: "timed out"))
             val result = titles?.mapIndexed { i, t -> DiscTitle(i, t.duration, t.isMenu) }
             if (result != null && disc.type != DiscType.DVD) withContext(Dispatchers.IO) { withPlaylists(disc, result) } else result
         } finally {
@@ -55,15 +55,21 @@ object TitleProbe {
 }
 
 /**
- * Matches libVLC's Blu-ray titles to playlists by length (to the second), so they can be put
- * in the disc's order. A title whose length matches several playlists gets the lowest number.
+ * Matches libVLC's Blu-ray titles to playlists by length, so they can be put in the disc's order.
+ * Episodes often have the same length to the second, so pairs are taken closest first (libVLC
+ * and the playlist agree to the millisecond) and each playlist is used once; among equally
+ * close ones the lowest playlist number wins.
  */
 private fun withPlaylists(disc: Disc, titles: List<DiscTitle>): List<DiscTitle> = try {
     val playlists = DiscFs.open(java.io.File(disc.path))?.use { Mpls.durations(it) }.orEmpty()
-    titles.map { t ->
-        val pl = playlists.entries.firstOrNull { abs(it.value - t.durationMs) < 1000 }?.key ?: -1
-        t.copy(playlist = pl)
-    }.also { Log.i(TAG, "Playlists: " + it.joinToString { t -> "${t.index}=${t.playlist}" }) }
+    val pairs = titles.flatMap { t ->
+        playlists.mapNotNull { (num, ms) -> abs(ms - t.durationMs).takeIf { it < 1000 }?.let { Triple(it, num, t.index) } }
+    }.sortedWith(compareBy({ it.first }, { it.second }))
+    val byTitle = mutableMapOf<Int, Int>()
+    val used = mutableSetOf<Int>()
+    for ((_, num, index) in pairs) if (index !in byTitle && num !in used) { byTitle[index] = num; used += num }
+    titles.map { it.copy(playlist = byTitle[it.index] ?: -1) }
+        .also { Log.i(TAG, "Playlists: " + it.joinToString { t -> "${t.index}=${t.playlist}" }) }
 } catch (t: Throwable) {
     Log.w(TAG, "Can't read playlists of ${disc.path}", t)
     titles

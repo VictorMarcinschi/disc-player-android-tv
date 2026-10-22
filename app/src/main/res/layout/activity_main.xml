@@ -135,7 +135,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:lineSpacingMultiplier="1.25"
-            android:text="Connect the drive with your MakeMKV backups. Each disc should be a folder containing BDMV (Blu-ray) or VIDEO_TS (DVD)."
+            android:text="Connect the drive with your disc backups: a folder containing BDMV (Blu-ray) or VIDEO_TS (DVD) for each disc, or .iso disc images."
             android:textColor="@color/text_secondary"
             android:textSize="17sp" />
     </LinearLayout>
