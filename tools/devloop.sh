@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 mkdir -p tools/queue
 echo "devloop: watching $(pwd)/tools/queue  (Ctrl-C to stop)"
 
-allowed=" connect devices build install launch stop deploy logs screenshot key ls info "
+allowed=" connect devices build install launch stop deploy logs screenshot key ls info emulator "
 
 while true; do
   for req in tools/queue/req-*; do

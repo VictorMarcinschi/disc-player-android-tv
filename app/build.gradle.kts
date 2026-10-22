@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "dev.discplayer"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "dev.discplayer"

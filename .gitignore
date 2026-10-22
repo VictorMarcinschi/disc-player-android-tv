@@ -7,3 +7,4 @@ local.properties
 tools/queue/
 logs/
 .tv-ip
+tools/env.sh

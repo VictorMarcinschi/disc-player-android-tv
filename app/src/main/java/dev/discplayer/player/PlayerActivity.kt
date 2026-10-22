@@ -28,6 +28,7 @@ import dev.discplayer.ui.formatTime
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
+import org.videolan.libvlc.interfaces.IMedia
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
@@ -42,6 +43,8 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_TIME = "time"
         const val MODE_MENUS = "menus"
         const val MODE_FEATURE = "feature"
+        // libvlc_navigate_popup in the C API; the Java binding has no constant for it.
+        private const val NAVIGATE_POPUP = 5
         private const val OSD_TIMEOUT = 5000L
     }
 
@@ -62,6 +65,7 @@ class PlayerActivity : AppCompatActivity() {
     private var pendingSeek: Long? = null
     private var seekStep = 10_000L
     private var lastTitle = -2
+    private var matchedFps = 0f
 
     private val handler = Handler(Looper.getMainLooper())
     private val hideOsd = Runnable { setOsdVisible(false) }
@@ -107,11 +111,9 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun start() {
-        val scheme = when {
-            disc.type == DiscType.DVD && withMenus -> "dvd"
-            disc.type == DiscType.DVD -> "dvdsimple"
-            else -> "bluray"
-        }
+        // DVDs always go through dvdnav: dvdsimple:// never reports title lengths, so the main
+        // feature can't be found. Without menus we jump straight to that title instead.
+        val scheme = if (disc.type == DiscType.DVD) "dvd" else "bluray"
         // Percent-encode the path (spaces, '#', '?' etc. in folder names); VLC decodes it again.
         val mrl = scheme + "://" + Uri.encode(File(disc.path).absolutePath, "/")
         Log.i(TAG, "MRL $mrl")
@@ -192,6 +194,8 @@ class PlayerActivity : AppCompatActivity() {
         if (startupDone) return
         val titles = mp.getTitles() ?: return
         if (titles.isEmpty()) return
+        // Titles can be listed before their lengths are known; picking the "longest" then would pick title 0.
+        if (resumeTitle < 0 && !withMenus && titles.none { it.duration > 0 }) return
         startupDone = true
         Log.i(TAG, "Titles: " + titles.mapIndexed { i, t -> "$i:${t.name ?: "-"}:${formatTime(t.duration)}${if (t.isMenu()) ":MENU" else ""}" }.joinToString())
         if (resumeTitle >= 0 && resumeTitle < titles.size) {
@@ -209,17 +213,46 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    /** DVDs: libVLC reports the frame rate late or not at all, so it also comes from the disc's IFOs. */
+    private val dvdFps: Map<Int, Float> by lazy {
+        if (disc.type == DiscType.DVD) DiscScanner.dvdFrameRates(disc.path).also { Log.i(TAG, "DVD frame rates by title: $it") } else emptyMap()
+    }
+
+    private fun videoFps(): Float? {
+        val vt = currentVideoTrack()
+        if (vt != null && vt.frameRateDen > 0 && vt.frameRateNum > 0) return vt.frameRateNum.toFloat() / vt.frameRateDen
+        return dvdFps[mp.getTitle()]
+    }
+
     private fun matchRefreshRate() {
         if (!store.matchFrameRate || inDiscMenu()) return
-        val vt = mp.getCurrentVideoTrack() ?: return
-        if (vt.frameRateDen <= 0 || vt.frameRateNum <= 0) return
-        displayMatcher.match(vt.frameRateNum.toFloat() / vt.frameRateDen)
+        val fps = videoFps() ?: return
+        if (fps == matchedFps) return
+        matchedFps = fps
+        displayMatcher.match(fps)
+    }
+
+    /**
+     * libVLC's Java Media caches its track list the first time it's read, which is usually
+     * before the decoder knows the size and frame rate (it stays "0x0"). Clearing the cache
+     * makes it ask the native side again.
+     */
+    private fun currentVideoTrack(): IMedia.VideoTrack? {
+        val media = mp.media ?: return null   // getMedia() adds a reference
+        try { runCatching { mediaTracksField?.set(media, null) } } finally { media.release() }
+        return mp.getCurrentVideoTrack()
+    }
+
+    private val mediaTracksField by lazy {
+        runCatching { Media::class.java.getDeclaredField("mNativeTracks").apply { isAccessible = true } }
+            .onFailure { Log.w(TAG, "Can't refresh libVLC track info", it) }.getOrNull()
     }
 
     private fun describeVideo(): String {
-        val vt = mp.getCurrentVideoTrack() ?: return "no video"
-        val fps = if (vt.frameRateDen > 0) "%.3f".format(vt.frameRateNum.toFloat() / vt.frameRateDen) else "?"
-        return "${vt.codec} ${vt.width}x${vt.height} ${fps}fps"
+        val vt = currentVideoTrack() ?: return "no video"
+        val fps = videoFps()?.let { "%.3f".format(it) } ?: "?"
+        val size = if (vt.width > 0) " ${vt.width}x${vt.height}" else ""
+        return "${vt.codec}$size ${fps}fps"
     }
 
     // ------------------------------------------------------------------ periodic UI update
@@ -231,6 +264,8 @@ class PlayerActivity : AppCompatActivity() {
         val cur = mp.getTitle()
         return cur in titles.indices && titles[cur].isMenu()
     }
+
+    private fun isMenuTitle(t: Int): Boolean = mp.getTitles()?.getOrNull(t)?.isMenu() == true
 
     private fun tick() {
         val menu = inDiscMenu()
@@ -244,11 +279,20 @@ class PlayerActivity : AppCompatActivity() {
             else "Disc menu  ·  ◀ ▲ ▼ ▶ navigate  ·  OK select"
 
         val t = mp.getTitle()
+        if (!withMenus && startupDone && disc.type == DiscType.DVD && isMenuTitle(t)) {
+            // The disc's own program went back to its menu (after the credits): treat it as the end.
+            Log.i(TAG, "DVD returned to its menu with menus off -> finishing")
+            store.clearResume(disc)
+            finish()
+            return
+        }
         if (t != lastTitle) {
             lastTitle = t
             b.seek.chapterOffsets = mp.getChapters(-1)?.map { it.timeOffset } ?: emptyList()
             matchRefreshRate()
         }
+        if (!startupDone) applyStartup()
+        if (matchedFps == 0f) matchRefreshRate()   // the frame rate is often only known a moment after Vout
         if (b.osd.visibility == View.VISIBLE) updateOsd()
         saveResume()
     }
@@ -283,7 +327,7 @@ class PlayerActivity : AppCompatActivity() {
         if (inDiscMenu()) return
         val len = mp.getLength()
         val time = mp.getTime()
-        if (len <= 0 || time < 60_000) return            // don't remember the first minute
+        if (len < 10 * 60_000 || time < 60_000) return   // not trailers or extras, and not the first minute
         if (time > len * 0.95) { store.clearResume(disc); return }
         store.saveResume(disc, ResumePoint(mp.getTitle(), time, len, withMenus, now))
     }
@@ -374,7 +418,7 @@ class PlayerActivity : AppCompatActivity() {
         } else {
             // Blu-ray: the pop-up menu (shown over the film) is what the remote's MENU key does on a real player.
             Log.i(TAG, "BD pop-up menu toggle")
-            mp.navigate(MediaPlayer.Navigate.Popup)
+            mp.navigate(NAVIGATE_POPUP)
             popupMode = !popupMode
         }
     }
@@ -532,7 +576,7 @@ class PlayerActivity : AppCompatActivity() {
             when {
                 panelOpen -> hidePanel()
                 osdOpen -> setOsdVisible(false)
-                popupMode -> { mp.navigate(MediaPlayer.Navigate.Popup); popupMode = false }
+                popupMode -> { mp.navigate(NAVIGATE_POPUP); popupMode = false }
                 else -> finish()
             }
             return true

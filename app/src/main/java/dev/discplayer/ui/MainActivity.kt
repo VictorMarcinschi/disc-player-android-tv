@@ -38,6 +38,7 @@ class MainActivity : AppCompatActivity() {
     private var scanJob: Job? = null
     private var heroJob: Job? = null
     private var focusedDisc: Disc? = null
+    private var focusedRow: String? = null
 
     private val mountReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -126,11 +127,23 @@ class MainActivity : AppCompatActivity() {
         val adapter = RowsAdapter(rows)
         b.rows.adapter = adapter
         if (discs.isNotEmpty()) {
-            val target = if (keepFocus) focusedDisc ?: discs.first() else rows.first().items.first()
+            val target = if (keepFocus) focusedDisc?.takeIf { it in discs } ?: discs.first() else rows.first().items.first()
             showHero(target, immediate = true)
-            if (!keepFocus) b.rows.post { b.rows.requestFocus() }
+            // A new adapter drops the focused card, so put focus back on the same disc (in the same row if it's still there).
+            val rowIndex = rows.indexOfFirst { it.title == focusedRow && target in it.items }
+                .takeIf { it >= 0 } ?: rows.indexOfFirst { target in it.items }
+            focusCard(rowIndex, rows[rowIndex].items.indexOf(target))
         } else {
             b.rescan.requestFocus()
+        }
+    }
+
+    private fun focusCard(row: Int, col: Int) {
+        b.rows.scrollToPosition(row)
+        b.rows.post {
+            val list = (b.rows.findViewHolderForAdapterPosition(row) as? RowsAdapter.VH)?.rb?.rowList ?: return@post
+            list.scrollToPosition(col)
+            list.post { list.findViewHolderForAdapterPosition(col)?.itemView?.requestFocus() ?: b.rows.requestFocus() }
         }
     }
 
@@ -188,11 +201,11 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: VH, position: Int) {
             val row = rows[position]
             holder.rb.rowTitle.text = row.title
-            holder.rb.rowList.adapter = CardsAdapter(row.items)
+            holder.rb.rowList.adapter = CardsAdapter(row.title, row.items)
         }
     }
 
-    private inner class CardsAdapter(val items: List<Disc>) : RecyclerView.Adapter<CardsAdapter.VH>() {
+    private inner class CardsAdapter(val rowTitle: String, val items: List<Disc>) : RecyclerView.Adapter<CardsAdapter.VH>() {
         inner class VH(val cb: ItemCardBinding) : RecyclerView.ViewHolder(cb.root)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
@@ -215,7 +228,7 @@ class MainActivity : AppCompatActivity() {
             cb.root.setOnFocusChangeListener { v, has ->
                 v.animate().scaleX(if (has) 1.1f else 1f).scaleY(if (has) 1.1f else 1f).translationZ(if (has) 12f else 0f)
                     .setDuration(150).start()
-                if (has) showHero(disc)
+                if (has) { focusedRow = rowTitle; showHero(disc) }
             }
         }
     }

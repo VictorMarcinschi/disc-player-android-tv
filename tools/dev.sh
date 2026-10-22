@@ -8,13 +8,15 @@
 #   tools/dev.sh key DPAD_DOWN [...]      press remote keys
 #   tools/dev.sh ls /storage              list a folder on the TV
 #   tools/dev.sh info                     TV build + display modes
+#   tools/dev.sh emulator                 boot the Android TV emulator (then use BDP_SERIAL=emulator-5554)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 [[ -f tools/env.sh ]] && source tools/env.sh
 mkdir -p tools/queue
 
 PKG=dev.discplayer
-SERIAL="$(cat .tv-ip 2>/dev/null || true)"
+# BDP_SERIAL=emulator-5554 targets the emulator instead of the TV.
+SERIAL="${BDP_SERIAL:-$(cat .tv-ip 2>/dev/null || true)}"
 adbs() { if [[ -n "$SERIAL" ]]; then adb -s "$SERIAL" "$@"; else adb "$@"; fi; }
 
 cmd="${1:-help}"; shift || true
@@ -41,15 +43,22 @@ case "$cmd" in
     adbs shell am start -n "$PKG/.ui.MainActivity" ;;
   logs)
     n="${1:-400}"
-    adbs logcat -d -v time | grep -E "BDP|VLC|libvlc|AndroidRuntime|FATAL|DEBUG  |$PKG|MediaCodec|ACodec" | tail -n "$n" ;;
+    adbs logcat -d -v time | grep -E "BDP|VLC|libvlc|AndroidRuntime|FATAL|DEBUG  |$PKG|MediaCodec|ACodec" | grep -v "MediaCodecInfo.getCapabilitiesForType" | tail -n "$n" ;;
   screenshot)
     adbs exec-out screencap -p > tools/queue/screen.png && echo "saved tools/queue/screen.png" ;;
   key)
     for k in "$@"; do adbs shell input keyevent "KEYCODE_$k"; sleep 0.4; done ;;
   ls) adbs shell ls -la "${1:-/storage}" ;;
+  emulator)
+    # Play Protect blocks sideloading this targetSdk-29 app on Google TV images; turn that off on the emulator.
+    (emulator -avd bdp_tv -no-snapshot-save -no-audio -gpu host >/dev/null 2>&1 &)
+    adb -s emulator-5554 wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+    adb -s emulator-5554 shell settings put global verifier_verify_adb_installs 0
+    adb -s emulator-5554 shell settings put global package_verifier_enable 0
+    echo "Emulator ready. Use: BDP_SERIAL=emulator-5554 tools/dev.sh deploy" ;;
   info)
     adbs shell getprop ro.product.model; adbs shell getprop ro.build.version.release
     adbs shell getprop ro.build.fingerprint
     adbs shell dumpsys display | grep -E "mode|DisplayDeviceInfo|hdr" | head -40 ;;
-  *) sed -n '2,12p' "$0" ;;
+  *) sed -n '2,14p' "$0" ;;
 esac

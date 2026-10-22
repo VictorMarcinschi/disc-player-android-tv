@@ -29,17 +29,24 @@ SDKMANAGER="$(brew --prefix)/share/android-commandlinetools/cmdline-tools/latest
 echo "==> Android SDK licences (review and accept with 'y')"
 "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
 echo "==> Installing SDK packages"
-"$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+# libVLC 3.7.6 requires compileSdk 36. The emulator + Android TV image are for debugging
+# without the TV (tools/dev.sh emulator); there's no arm64 Android 10 TV image, 12 is closest.
+"$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-36" "build-tools;36.0.0" "platform-tools" \
+  "emulator" "system-images;android-31;android-tv;arm64-v8a"
+[[ -d "$HOME/.android/avd/bdp_tv.avd" ]] || echo no | "$(dirname "$SDKMANAGER")/avdmanager" create avd -n bdp_tv \
+  -k "system-images;android-31;android-tv;arm64-v8a" -d tv_1080p
+# Room for a few real disc backups (pushed with adb).
+sed -i '' 's/^disk.dataPartition.size=.*/disk.dataPartition.size=64G/' "$HOME/.android/avd/bdp_tv.avd/config.ini" 2>/dev/null || true
 
 echo "sdk.dir=$ANDROID_HOME" > local.properties
 cat > tools/env.sh <<EOF
 export JAVA_HOME="$JAVA_HOME"
 export ANDROID_HOME="$ANDROID_HOME"
-export PATH="\$JAVA_HOME/bin:\$ANDROID_HOME/platform-tools:\$PATH"
+export PATH="\$JAVA_HOME/bin:\$ANDROID_HOME/platform-tools:\$ANDROID_HOME/emulator:\$PATH"
 EOF
 
 echo "==> Generating Gradle wrapper"
-gradle wrapper --gradle-version 8.9 --distribution-type bin
+[[ -x gradlew ]] || gradle wrapper --gradle-version 8.13 --distribution-type bin
 
 echo "==> First build (downloads libVLC and the Android Gradle plugin; takes a few minutes)"
 source tools/env.sh
