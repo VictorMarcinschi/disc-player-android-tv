@@ -149,7 +149,10 @@ class PlayerActivity : AppCompatActivity() {
             Log.i(TAG, "File ${files[fileIndex].name}")
             Media(libVLC, files[fileIndex].absolutePath)
         } else Media(libVLC, Uri.parse(disc.mrl))
-        media.setHWDecoderEnabled(true, false)
+        // DVDs decode in software: on the Bravia, MediaCodec drops the single still frame a DVD menu
+        // is made of (the new menu's buttons appear over the old picture). 720x576 MPEG-2 is cheap,
+        // and software frames also get libVLC's deinterlacing. Blu-ray and files stay hardware.
+        media.setHWDecoderEnabled(disc.type != DiscType.DVD, false)
         if (disc.isBluRay) media.addOption(if (withMenus) ":bluray-menu" else ":no-bluray-menu")
         mp.setMedia(media)
         media.release()
