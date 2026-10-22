@@ -21,7 +21,9 @@ import dev.discplayer.R
 import dev.discplayer.databinding.ActivityPlayerBinding
 import dev.discplayer.databinding.ItemPanelBinding
 import dev.discplayer.library.Disc
+import dev.discplayer.library.DiscFs
 import dev.discplayer.library.DiscScanner
+import dev.discplayer.library.Mpls
 import dev.discplayer.library.DiscType
 import dev.discplayer.library.ResumePoint
 import dev.discplayer.library.Store
@@ -33,6 +35,7 @@ import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.interfaces.IMedia
 import java.io.File
+import kotlin.math.abs
 import java.text.DateFormat
 import java.util.Date
 
@@ -261,9 +264,22 @@ class PlayerActivity : AppCompatActivity() {
      * makes it ask the native side again.
      */
     private fun currentVideoTrack(): IMedia.VideoTrack? {
-        val media = mp.media ?: return null   // getMedia() adds a reference
-        try { runCatching { mediaTracksField?.set(media, null) } } finally { media.release() }
+        refreshMediaTracks()
         return mp.getCurrentVideoTrack()
+    }
+
+    /** The media's elementary streams (codec, channels, ...), freshly read. */
+    private fun mediaTracks(): List<IMedia.Track> {
+        val media = mp.media ?: return emptyList()   // getMedia() adds a reference
+        return try {
+            runCatching { mediaTracksField?.set(media, null) }
+            (0 until media.trackCount).mapNotNull { media.getTrack(it) }
+        } finally { media.release() }
+    }
+
+    private fun refreshMediaTracks() {
+        val media = mp.media ?: return
+        try { runCatching { mediaTracksField?.set(media, null) } } finally { media.release() }
     }
 
     private val mediaTracksField by lazy {
@@ -591,9 +607,80 @@ class PlayerActivity : AppCompatActivity() {
     private fun showAudio() {
         val cur = mp.getAudioTrack()
         val tracks = mp.getAudioTracks()?.filter { it.id >= 0 } ?: emptyList()
-        showPanel("Audio", tracks.map { t ->
-            Option(t.name ?: "Track ${t.id}", selected = t.id == cur) { mp.setAudioTrack(t.id); flash("Audio: ${t.name}") }
+        val streams = mediaTracks().filterIsInstance<IMedia.AudioTrack>()
+        // DVDs and files share stream ids with the track list; Blu-ray lists PIDs there, but in the same order.
+        val byPosition = streams.none { s -> tracks.any { it.id == s.id } } && streams.size == tracks.size
+        val playlist = if (disc.isBluRay) bluRayAudio(currentTitle(), tracks.size) else emptyList()
+        showPanel("Audio", tracks.mapIndexed { i, t ->
+            val es = if (byPosition) streams[i] else streams.firstOrNull { it.id == t.id }
+            val label = if (playlist.size == tracks.size) {
+                (audioLabel(t.name, null).first) to listOfNotNull(playlist[i].format, playlist[i].layout).joinToString("  ·  ")
+            } else audioLabel(t.name, es)
+            Option(label.first, label.second, selected = t.id == cur) { mp.setAudioTrack(t.id); flash("Audio: ${label.first}") }
         })
+    }
+
+    private val bluRayAudioCache = mutableMapOf<Int, List<Mpls.Audio>>()
+
+    /**
+     * What the playlist behind libVLC title [title] says about its [count] audio streams (Blu-ray
+     * only). Playlists of exactly the same length can't be told apart by length (Incredibles 2 has
+     * a one-track variant beside the real ones), so when the matched one has a different number of
+     * streams, another playlist of the same length with the right number is used.
+     */
+    private fun bluRayAudio(title: Int, count: Int): List<Mpls.Audio> = bluRayAudioCache.getOrPut(title) {
+        val playlist = store.titles(disc)?.firstOrNull { it.index == title }?.playlist ?: -1
+        if (playlist < 0) return@getOrPut emptyList()
+        runCatching {
+            DiscFs.open(File(disc.path))?.use { fs ->
+                Mpls.audioStreams(fs, playlist).takeIf { it.size == count } ?: run {
+                    val durations = Mpls.durations(fs)
+                    val length = durations[playlist] ?: return@run null
+                    durations.filter { abs(it.value - length) < 1000 && it.key != playlist }.keys
+                        .asSequence().map { Mpls.audioStreams(fs, it) }.firstOrNull { it.size == count }
+                }
+            }
+        }.onFailure { Log.w(TAG, "Can't read playlist $playlist", it) }.getOrNull().orEmpty()
+            .also { Log.i(TAG, "Title $title (playlist $playlist) audio: $it") }
+    }
+
+    /**
+     * "Track 3 - [English]" plus its stream -> ("English", "Dolby TrueHD · 7.1"). libVLC's own
+     * names only carry the language, which isn't enough when a disc has five English tracks.
+     */
+    private fun audioLabel(name: String?, es: IMedia.AudioTrack?): Pair<String, String?> {
+        val language = name?.let { Regex("\\[(.+?)]").find(it)?.groupValues?.get(1) }
+            ?: es?.language?.takeIf { it.isNotBlank() }
+            ?: name ?: "Unknown"
+        val details = listOfNotNull(
+            es?.description?.takeIf { it.isNotBlank() && it != language },
+            es?.let { audioFormat(it) },
+            es?.channels?.let { channelLayout(it) },
+        ).distinct().joinToString("  ·  ").ifEmpty { null }
+        return language to details
+    }
+
+    private fun audioFormat(es: IMedia.AudioTrack): String? {
+        val c = "${es.codec} ${es.originalCodec}".lowercase()
+        return when {
+            "truehd" in c || "mlp" in c -> "Dolby TrueHD"
+            "eac3" in c || "e-ac3" in c || "a/52 b" in c -> "Dolby Digital Plus"
+            "a52" in c || "a/52" in c || "ac3" in c || "ac-3" in c -> "Dolby Digital"
+            "dts" in c -> "DTS"
+            "lpcm" in c || "pcm" in c -> "PCM"
+            "aac" in c || "mp4a" in c -> "AAC"
+            "mpeg audio" in c || "mpga" in c || "mp3" in c -> "MPEG audio"
+            else -> es.codec?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    private fun channelLayout(channels: Int): String? = when (channels) {
+        0 -> null
+        1 -> "Mono"
+        2 -> "Stereo"
+        6 -> "5.1"
+        8 -> "7.1"
+        else -> "$channels channels"
     }
 
     private fun showSubtitles() {

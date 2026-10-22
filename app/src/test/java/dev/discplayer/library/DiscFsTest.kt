@@ -27,6 +27,8 @@ class DiscFsTest {
                     println("  index.bdmv ${String(index, Charsets.US_ASCII)}  JAR=${fs.list("BDMV/JAR")?.size}  " +
                         "META/DL=${fs.list("BDMV/META/DL")?.map { "${it.name}:${it.size}" }}  PLAYLIST=${fs.list("BDMV/PLAYLIST")?.size}")
                     assertTrue(String(index, 0, 4, Charsets.US_ASCII) == "INDX")
+                    val longest = Mpls.durations(fs).maxByOrNull { it.value }?.key
+                    if (longest != null) println("  playlist $longest audio: ${Mpls.audioStreams(fs, longest)}")
                 } else {
                     val ifo = fs.read("VIDEO_TS/VIDEO_TS.IFO", 12)
                     println("  VIDEO_TS=${fs.list("VIDEO_TS")?.size} files, IFO=${ifo?.let { String(it, Charsets.US_ASCII) }}")

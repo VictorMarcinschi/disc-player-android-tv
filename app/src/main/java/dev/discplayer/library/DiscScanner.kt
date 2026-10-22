@@ -49,7 +49,7 @@ object DiscScanner {
             walk(root, 0, name, discs)
             Log.i(TAG, "Volume $name ($root): ${discs.size - before} discs")
         }
-        return discs.sortedBy { it.title.lowercase() }
+        return discs.sortedWith { a, b -> naturalCompare(a.title, b.title) }
     }
 
     private fun walk(dir: File, depth: Int, volume: String, out: MutableList<Disc>) {
@@ -84,7 +84,7 @@ object DiscScanner {
         val userCover = if (isImage) siblingImage(target, "", "-poster", "-cover") ?: userImage(target.parentFile, "poster", "cover", "folder")
             else userImage(target, "poster", "cover", "folder")
         val userBackdrop = if (isImage) siblingImage(target, "-fanart", "-backdrop") else userImage(target, "fanart", "backdrop", "background")
-        val name = discName(target)
+        val name = seasonDisc(discName(target))
 
         val index = fs.read("BDMV/index.bdmv", 8)
         if (index != null) {
@@ -95,7 +95,7 @@ object DiscScanner {
             val cover = userCover ?: metaImage(fs, target)
             return Disc(
                 path = target.absolutePath,
-                title = metaTitle?.let { if (it.any(Char::isLowerCase)) it else prettify(it) } ?: name,
+                title = seasonDisc(metaTitle?.let { if (it.any(Char::isLowerCase)) it else prettify(it) } ?: name),
                 type = if (version == "0300") DiscType.UHD else DiscType.BLURAY,
                 hasJavaMenus = hasJava,
                 coverPath = cover,
@@ -230,6 +230,29 @@ object DiscScanner {
 
     private fun unescapeXml(s: String) = s.replace("&amp;", "&").replace("&apos;", "'")
         .replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">")
+
+    /**
+     * One spelling for TV disc names, so a series lists consistently whatever each disc calls
+     * itself: "The Big Bang Theory S4 D1" and "Sex And The City S2 Disc 1" become
+     * "... Season 4 Disc 1" / "... Season 2 Disc 1", like "... Season 1 Disc 1".
+     */
+    fun seasonDisc(title: String): String =
+        title.replace(Regex("(?i)\\bS(?:eason)?\\s*(\\d+)\\s*(?:D|Disc|Disk)\\s*(\\d+)\\b"), "Season $1 Disc $2")
+
+    /** Case-insensitive, with numbers compared by value: "Season 2" before "Season 10". */
+    fun naturalCompare(a: String, b: String): Int {
+        val chunk = Regex("\\d+|\\D+")
+        val x = chunk.findAll(a.lowercase()).map { it.value }.toList()
+        val y = chunk.findAll(b.lowercase()).map { it.value }.toList()
+        for (i in 0 until minOf(x.size, y.size)) {
+            val c = if (x[i][0].isDigit() && y[i][0].isDigit())
+                compareValues(x[i].trimStart('0').length, y[i].trimStart('0').length).takeIf { it != 0 }
+                    ?: x[i].trimStart('0').compareTo(y[i].trimStart('0'))
+            else x[i].compareTo(y[i])
+            if (c != 0) return c
+        }
+        return x.size - y.size
+    }
 
     /** "THE_DARK_KNIGHT" -> "The Dark Knight" */
     fun prettify(raw: String): String {
