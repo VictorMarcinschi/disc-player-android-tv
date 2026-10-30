@@ -36,6 +36,8 @@ tools/dev.sh deploy            # build, install, launch
 tools/dev.sh logs              # app + libVLC log
 ```
 
+For Claude Code there's a project skill, `.claude/skills/disc-player-dev`: how to build, deploy and debug on the emulator and the TV, the test discs, and the platform pitfalls found so far. `docs/macos-player-prompt.md` is a starting prompt for a macOS version of the app.
+
 Unit tests: `./gradlew testDebugUnitTest`. To also check the disc readers against real backups, name them: `BDP_TEST_DISCS="/Volumes/MOVIES/Movies/TANGLED.iso:/path/to/BD.iso" ./gradlew testDebugUnitTest`.
 
 ### Emulator
