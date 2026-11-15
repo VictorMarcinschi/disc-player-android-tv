@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.os.Bundle
 import android.util.Log
 import android.view.LayoutInflater
@@ -53,7 +54,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(b.root)
         store = Store(this)
 
-        b.rows.layoutManager = LinearLayoutManager(this)
+        b.rows.layoutManager = RowAlignLayoutManager(this)
         b.rows.itemAnimator = null
         b.rescan.setOnClickListener { rescan() }
         b.settings.setOnClickListener { showSettings() }
@@ -184,6 +185,22 @@ class MainActivity : AppCompatActivity() {
             }
             .setPositiveButton("Done", null)
             .show()
+    }
+
+    /**
+     * The rows area fits one row. Plain RecyclerView focus scrolling moves just enough to show the
+     * focused card, which left the row's title hidden and the enlarged card cut off at the top, so
+     * the focused row is always aligned with the top of the list instead (as TV launchers do).
+     */
+    private class RowAlignLayoutManager(context: Context) : LinearLayoutManager(context) {
+        override fun requestChildRectangleOnScreen(
+            parent: RecyclerView, child: View, rect: Rect, immediate: Boolean, focusedChildVisible: Boolean,
+        ): Boolean {
+            val dy = child.top - parent.paddingTop
+            if (dy == 0) return false
+            if (immediate) parent.scrollBy(0, dy) else parent.smoothScrollBy(0, dy)
+            return true
+        }
     }
 
     // ---- adapters ----

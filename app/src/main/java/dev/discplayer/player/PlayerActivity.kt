@@ -441,8 +441,12 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (t != lastTitle) {
             lastTitle = t
-            b.seek.chapterOffsets = mp.getChapters(-1)?.map { it.timeOffset } ?: emptyList()
+            b.seek.chapterOffsets = emptyList()
             matchRefreshRate()
+        }
+        // Chapters can arrive after the title starts (e.g. resuming a file), so keep asking until there are some.
+        if (b.seek.chapterOffsets.isEmpty()) {
+            mp.getChapters(-1)?.takeIf { it.isNotEmpty() }?.let { c -> b.seek.chapterOffsets = c.map { it.timeOffset } }
         }
         if (!startupDone) applyStartup()
         if (matchedFps == 0f) matchRefreshRate()   // the frame rate is often only known a moment after Vout
