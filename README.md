@@ -1,57 +1,122 @@
 # Disc Player for Android TV
 
-Plays MakeMKV **Backup**-mode folders (`BDMV/` for Blu-ray/UHD, `VIDEO_TS/` for DVD) from a USB drive on a Sony Bravia (Android 10), with disc menus wherever Android can run them.
+**Play your DVD and Blu-ray backups on an Android TV the way a disc player would: with their menus, in 4K HDR, and with TV series that play episode after episode.**
 
-## What works
-- **Library**: scans every USB volume (4 folder levels deep) for disc folders and `.iso` disc images. It reads the disc title and artwork from `BDMV/META`. You can add your own `poster.jpg` / `fanart.jpg` next to `BDMV`/`VIDEO_TS`, or `<name>.jpg` / `<name>-fanart.jpg` next to `<name>.iso`. Rows: *Continue watching*, *4K Ultra HD*, *Blu-ray*, *DVD*.
-- **ISO images**: identified exactly like folders, by looking inside them (UDF, including the UDF 2.50 metadata partition Blu-rays use, or ISO9660): `BDMV/index.bdmv` and its version (Blu-ray or UHD), `BDMV/JAR`/`BDJO` for Java menus, the disc title and artwork from `BDMV/META`, or `VIDEO_TS/VIDEO_TS.IFO` for DVDs. DVD images play with their menus like `VIDEO_TS` folders. libVLC hasn't been tried on a real Blu-ray image yet.
-- **Video-file folders**: a folder of MakeMKV "MKV mode" files (`<name>_tNN.mkv`, e.g. `title_t00.mkv`) shows up in a *Video files* row. Each file is one title, so episodes work as on discs (Play all, Select episode, next one starts by itself). No disc menus, of course.
-- **TV discs**: the first time a disc page opens, the app reads the disc's titles (about a second, then cached). Several titles of similar length are episodes: the page offers *Play all episodes* and *Select episode*, and the next episode starts when one ends. Blu-ray episodes are put in playlist order, because libVLC's title order is just the file system's.
-- **Audio tracks** show their format and layout, e.g. *English · Dolby TrueHD · Surround*. For Blu-rays this comes from the playlist (so it's there before a track has played, down to DTS-HD Master Audio); for DVDs and video files from the streams (*Dolby Digital · 5.1*).
-- **TV disc names** are spelled one way whatever each disc calls itself (*S4 D1* becomes *Season 4 Disc 1*), and rows sort numbers by value, so seasons and discs list in order.
-- **Damaged or incomplete discs**: if a disc can't be opened, or playback stops well before the end of the title, a message says so and OK goes back to the library.
-- **DVD**: full menus through libdvdnav (`dvd://`). *Main video* jumps straight to the longest title and skips the menus and trailers.
-- **Blu-ray with HDMV menus**: full menus and pop-up menus through libbluray.
-- **Blu-ray with Java (BD-J) menus**: Android has no BD-J runtime, so these discs play the longest title. Titles, chapters, audio and subtitles are in the player's own menu. The app detects these discs (`BDMV/JAR`, `BDMV/BDJO`) and labels them `JAVA MENUS`.
-- **4K/HDR**: hardware HEVC decoding through MediaCodec straight to a SurfaceView, so the TV gets the HDR10 signal. Refresh-rate matching (23.976/24/25/50 Hz) is on by default.
-- **Resume**: per disc. It saves the title and position every 10 seconds.
+![Library](docs/screenshots/library.png)
+
+Disc Player scans a USB drive for disc backups (MakeMKV "Backup" folders, `.iso` images and MakeMKV MKV folders) and shows them as a library with their artwork. Playback is built on [libVLC](https://www.videolan.org/vlc/libvlc.html), so DVDs keep their full menus, Blu-rays with simple (HDMV) menus get those menus, and 4K discs play with hardware decoding and HDR.
+
+It was built for, and tested on, a Sony BRAVIA (Android 10). It should run on any Android TV device from Android 7 up.
+
+## Features
+
+- **Library from a USB drive**: finds discs up to four folders deep and sorts them into *Continue watching*, *4K Ultra HD*, *Blu-ray*, *DVD* and *Video files*. Titles and artwork come from the disc itself (`BDMV/META`), or from your own `poster.jpg`/`fanart.jpg`. TV discs are named consistently ("Season 4 Disc 1") and sorted in order.
+- **Discs identified by what's inside them**, including inside `.iso` images (UDF 1.02–2.60 and ISO9660), never by file size: Blu-ray, 4K UHD or DVD, and whether a Blu-ray uses Java menus.
+- **DVD menus**, complete with animated menus and transitions. *Main video* skips the menus and trailers and goes straight to the film.
+- **Blu-ray menus** for discs with HDMV menus, including pop-up menus. Discs with Java (BD-J) menus, which no Android player can run, play the main video, and titles, chapters, audio and subtitles are in the player's own menu.
+- **TV series**: the app recognises discs (and MakeMKV MKV folders) that hold episodes and offers *Play all episodes* and *Select episode*. The next episode starts by itself, and resume remembers which episode you were on. On Blu-rays, episodes follow the disc's playlist order, not libVLC's file-system order.
+- **4K HDR**: hardware HEVC decoding straight to the screen, so the TV switches into HDR10 for UHD discs. DVDs decode in software, which keeps menu stills reliable and gives them proper deinterlacing.
+- **Audio tracks you can tell apart**: "English · Dolby TrueHD · Surround", "English · Dolby Digital · Stereo" (a commentary). For Blu-rays the details come from the disc's playlist, down to DTS-HD Master Audio.
+- **Resume** for every disc, plus a clear message when a backup is damaged or incomplete instead of the player just closing.
+- **Made for the remote**: coloured buttons for audio, subtitles, chapters and the disc menu; left/right to seek, faster when held.
+
+## Screenshots
+
+| | |
+|---|---|
+| ![A TV disc](docs/screenshots/disc-episodes.png) | ![Select an episode](docs/screenshots/episode-picker.png) |
+| A TV disc: play all episodes or pick one | The episode list |
+| ![Playing, with controls](docs/screenshots/player.png) | ![Audio tracks](docs/screenshots/audio.png) |
+| Playback controls, chapters and end time | Audio tracks with their format |
+| ![DVD menu](docs/screenshots/dvd-menu.png) | ![DVD disc page](docs/screenshots/disc-dvd.png) |
+| A DVD's own menu | A DVD: play with menus, or go straight to the film |
+
+The screenshots use a demo library of made-up discs (`tools/demo/`), so they show no third-party artwork.
+
+## Supported backups
+
+| On the drive | Shown as | Notes |
+|---|---|---|
+| A folder with `BDMV/` | Blu-ray or 4K Ultra HD | MakeMKV "Backup" mode. HDMV menus work; BD-J discs play the main video. |
+| A folder with `VIDEO_TS/` | DVD | Full menus. |
+| `<name>.iso` | DVD (or Blu-ray) | Read in place, no mounting. DVD images are well tested; Blu-ray images are recognised, but playing them hasn't been tried on real discs yet. |
+| A folder of `<name>_tNN.mkv` | Video files | MakeMKV "MKV" mode; each file is a title (and an episode, on TV discs). |
+
+The app doesn't decrypt anything: it plays backups you've already made.
+
+### Organising your drive
+
+```
+Movies/
+  THE_CLOCKMAKER/            ← BDMV/ inside; poster.jpg and fanart.jpg optional
+  PAPER_PLANES.iso
+  PAPER_PLANES.jpg           ← poster for the .iso (PAPER_PLANES-fanart.jpg for the background)
+TV Shows/
+  HARBOR_LANE_S1_D1/         ← shown as "Harbor Lane Season 1 Disc 1"
+  Coastline S2/Disc1/        ← generic names like "Disc1" get the parent's name
+      title_t00.mkv …
+```
+
+Format the drive as exFAT or NTFS: FAT32 can't hold files over 4 GB.
 
 ## Remote
-| Key | Playing | Disc menu shown |
+
+| Key | While playing | In a disc menu |
 |---|---|---|
-| ◀ ▶ | seek ±10 s (hold to speed up) | move in menu |
-| ▲ ▼ | show controls | move in menu |
-| OK | play/pause + controls | select |
-| MENU / Guide / Blue | DVD menu or BD pop-up menu | |
+| ◀ ▶ | seek −/+10 s (hold to go faster) | move |
+| ▲ ▼ | show the controls | move |
+| OK | pause/play and show the controls | select |
+| MENU / Guide / Blue | DVD menu or Blu-ray pop-up menu | |
 | Red / Green / Yellow | audio / subtitles / chapters | |
-| ⏭ ⏮ (CH+/−) | next/previous chapter | |
+| ⏭ ⏮ (CH+/−) | next / previous chapter | |
 | ⏩ ⏪ | +30 s / −10 s | |
-| BACK | close panel → hide controls → close pop-up → exit | |
+| BACK | close panel → hide controls → close pop-up → leave | |
 
-## Build
+## Install
+
+The app is sideloaded (it targets SDK 29 on purpose, which keeps the direct USB file access that libVLC's disc modules need on Android 10).
+
+1. On the TV: *Settings → Device Preferences → About*, press *Build* seven times, then turn on *Developer options → USB debugging* (and *network debugging*, if your TV lists it).
+2. On a Mac (the scripts use Homebrew):
+   ```bash
+   tools/setup.sh
+   ```
+   It installs JDK 17, the Android SDK and an Android TV emulator, and does a first build. It asks you to accept the Android SDK licences.
+3. Connect to the TV and install:
+   ```bash
+   tools/dev.sh connect <TV-IP>
+   tools/dev.sh deploy
+   ```
+   Accept the "Allow USB debugging?" prompt on the TV the first time.
+
+You can also open the project in Android Studio, or build an APK with `./gradlew assembleDebug` and install it with `adb install`.
+
+## Limitations
+
+- **Java (BD-J) Blu-ray menus** can't run on Android; those discs play their main video instead.
+- **Text subtitles** (SRT/ASS inside MKV files) aren't shown. Disc subtitles (DVD, PGS) are. libVLC's text renderer is off because its font scan delayed the first frame by half a minute on the TV.
+- **Refresh-rate matching** (23.976/24/25/50 Hz) only works on devices that expose those display modes to Android. Many TVs' built-in panels don't, and handle film cadence themselves.
+- Tested on one TV (Sony BRAVIA 4K UR3, Android 10) and the Android TV emulator.
+
+## Development
+
+```bash
+tools/dev.sh deploy        # build, install, start (waits until the app is in front)
+tools/dev.sh logs          # app + libVLC log
+tools/dev.sh screenshot    # tools/queue/screen.png
+tools/dev.sh key DPAD_DOWN # remote keys, only while the app is in front
+tools/dev.sh focus         # which disc card is selected
+tools/dev.sh emulator      # boot the Android TV emulator; then BDP_SERIAL=emulator-5554 tools/dev.sh …
+./gradlew testDebugUnitTest
 ```
-tools/setup.sh                 # once: JDK 17, Android SDK, Gradle wrapper, Android Studio
-tools/dev.sh connect <TV-IP>   # TV: Developer options → USB debugging on
-tools/dev.sh deploy            # build, install, launch
-tools/dev.sh logs              # app + libVLC log
-```
 
-For Claude Code there's a project skill, `.claude/skills/disc-player-dev`: how to build, deploy and debug on the emulator and the TV, the test discs, and the platform pitfalls found so far. `docs/macos-player-prompt.md` is a starting prompt for a macOS version of the app.
+- The emulator scans its internal storage like a USB drive: `adb -s emulator-5554 push <disc> /sdcard/Movies/`. It decodes HEVC in software and only offers 60 Hz, so HDR needs a real TV.
+- `tools/demo/make_discs.sh <dir>` builds the demo library used for the screenshots: a playable DVD image with a menu, an MKV episode folder with three audio tracks, and artwork-only Blu-ray and 4K entries. It needs ffmpeg, dvdauthor and Pillow.
+- To test the disc readers against your own backups: `BDP_TEST_DISCS="/path/one.iso:/path/BDMV-folder" ./gradlew testDebugUnitTest`.
+- For [Claude Code](https://claude.com/claude-code) there's a project skill, `.claude/skills/disc-player-dev`, covering the build/debug loop and the platform pitfalls found so far (`references/pitfalls.md` is worth reading by hand too). `docs/macos-player-prompt.md` is a starting prompt for a macOS version.
 
-Unit tests: `./gradlew testDebugUnitTest`. To also check the disc readers against real backups, name them: `BDP_TEST_DISCS="/Volumes/MOVIES/Movies/TANGLED.iso:/path/to/BD.iso" ./gradlew testDebugUnitTest`.
+Code layout: `library/` finds and reads discs (file systems, playlists, episode detection), `player/` is the playback screen, `ui/` the library and disc pages.
 
-### Emulator
-`tools/setup.sh` also creates an Android TV emulator (`bdp_tv`, Android 12 arm64, 64 GB storage):
-```
-tools/dev.sh emulator
-BDP_SERIAL=emulator-5554 tools/dev.sh deploy
-adb -s emulator-5554 push /Volumes/MOVIES/Movies/TANGLED.iso /sdcard/Movies/
-```
-Internal storage (`/sdcard`) is scanned like a USB drive. The emulator only offers 60 Hz and decodes HEVC in software, so refresh-rate switching and HDR still need the TV.
-You can also open the folder in Android Studio.
+## License
 
-`tools/devloop.sh` lets Claude run allow-listed `dev.sh` commands through `tools/queue/`. Stop it with Ctrl-C.
-
-## Notes
-- Format the drive as exFAT or NTFS. FAT32 can't hold the >4 GB `.m2ts` files.
-- The app targets SDK 29 on purpose. That keeps direct file access to USB drives on Android 10, which libVLC's native disc modules need. Install it by sideloading; it isn't meant for the Play Store.
+MIT, see [LICENSE](LICENSE). The app bundles libVLC (LGPL-2.1-or-later) and other libraries under their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
