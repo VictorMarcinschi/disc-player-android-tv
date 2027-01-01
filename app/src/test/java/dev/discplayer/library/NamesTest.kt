@@ -20,4 +20,19 @@ class NamesTest {
             listOf("Aristocats", "show season 1 disc 1", "Show Season 2 Disc 1", "Show Season 2 Disc 2", "Show Season 10 Disc 1"),
             titles.sortedWith { a, b -> DiscScanner.naturalCompare(a, b) })
     }
+
+    @Test
+    fun titlesAreFiledUnderTheirFirstLetter() {
+        assertEquals('M', DiscScanner.indexLetter("Mulan"))
+        assertEquals('S', DiscScanner.indexLetter("shrek 2"))
+        assertEquals('B', DiscScanner.indexLetter("The Big Bang Theory Season 4 Disc 1"))
+        assertEquals('M', DiscScanner.indexLetter("the matrix"))
+        assertEquals('T', DiscScanner.indexLetter("Thelma & Louise"))
+        assertEquals('T', DiscScanner.indexLetter("The"))
+        assertEquals('#', DiscScanner.indexLetter("The 39 Steps"))
+        assertEquals('E', DiscScanner.indexLetter("Élite"))
+        assertEquals('#', DiscScanner.indexLetter("300"))
+        assertEquals('#', DiscScanner.indexLetter("(500) Days of Summer"))
+        assertEquals('#', DiscScanner.indexLetter(""))
+    }
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.storage.StorageManager
 import android.util.Log
 import java.io.File
+import java.text.Normalizer
 
 private const val TAG = "BDP.Scanner"
 private const val MAX_DEPTH = 4
@@ -49,7 +50,7 @@ object DiscScanner {
             walk(root, 0, name, discs)
             Log.i(TAG, "Volume $name ($root): ${discs.size - before} discs")
         }
-        return discs.sortedWith { a, b -> naturalCompare(a.title, b.title) }
+        return discs.sortedWith { a, b -> naturalCompare(sortTitle(a.title), sortTitle(b.title)) }
     }
 
     private fun walk(dir: File, depth: Int, volume: String, out: MutableList<Disc>) {
@@ -253,6 +254,18 @@ object DiscScanner {
         }
         return x.size - y.size
     }
+
+    /** The title without a leading "The", for sorting and filing: "The Matrix" -> "Matrix", "Thelma" and "The" stay. */
+    fun sortTitle(title: String): String = title.trim().replace(Regex("^the\\s+", RegexOption.IGNORE_CASE), "")
+
+    /** The letter a title is filed under: "Élite" -> 'E', "The Matrix" -> 'M', "300" or "(500) Days" -> '#'. */
+    fun indexLetter(title: String): Char {
+        val first = Normalizer.normalize(sortTitle(title), Normalizer.Form.NFD).firstOrNull() ?: return '#'
+        return if (first.isLetter()) first.uppercaseChar() else '#'
+    }
+
+    /** Groups discs by [indexLetter], '#' first and then alphabetically; the order within a letter is kept. */
+    fun byLetter(discs: List<Disc>): Map<Char, List<Disc>> = discs.groupBy { indexLetter(it.title) }.toSortedMap()
 
     /** "THE_DARK_KNIGHT" -> "The Dark Knight" */
     fun prettify(raw: String): String {

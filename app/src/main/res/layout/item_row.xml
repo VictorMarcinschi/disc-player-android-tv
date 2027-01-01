@@ -14,7 +14,7 @@
         android:textColor="@color/text_secondary"
         android:textSize="15sp" />
 
-    <androidx.recyclerview.widget.RecyclerView
+    <dev.discplayer.ui.CardRowView
         android:id="@+id/rowList"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

@@ -114,16 +114,18 @@ class MainActivity : AppCompatActivity() {
 
     private data class Row(val title: String, val items: List<Disc>)
 
+    /** One row per first letter: "DVD · A", "DVD · B"… Titles must stay unique, focus is restored by them. */
+    private fun letterRows(category: String, type: DiscType): List<Row> =
+        DiscScanner.byLetter(discs.filter { it.type == type }).map { (letter, items) -> Row("$category · $letter", items) }
+
     private fun render(keepFocus: Boolean = false) {
         val resumeOrder = discs.mapNotNull { d -> store.resume(d)?.let { d to it.updatedAt } }
             .sortedByDescending { it.second }.map { it.first }
-        val rows = listOfNotNull(
-            Row("Continue watching", resumeOrder).takeIf { it.items.isNotEmpty() },
-            Row("4K Ultra HD", discs.filter { it.type == DiscType.UHD }).takeIf { it.items.isNotEmpty() },
-            Row("Blu-ray", discs.filter { it.type == DiscType.BLURAY }).takeIf { it.items.isNotEmpty() },
-            Row("DVD", discs.filter { it.type == DiscType.DVD }).takeIf { it.items.isNotEmpty() },
-            Row("Video files", discs.filter { it.type == DiscType.MKV }).takeIf { it.items.isNotEmpty() },
-        )
+        val rows = listOf(Row("Continue watching", resumeOrder)).filter { it.items.isNotEmpty() } +
+            letterRows("4K Ultra HD", DiscType.UHD) +
+            letterRows("Blu-ray", DiscType.BLURAY) +
+            letterRows("DVD", DiscType.DVD) +
+            letterRows("Video files", DiscType.MKV)
         b.empty.visibility = if (discs.isEmpty()) View.VISIBLE else View.GONE
         b.hero.visibility = if (discs.isEmpty()) View.INVISIBLE else View.VISIBLE
         val adapter = RowsAdapter(rows)

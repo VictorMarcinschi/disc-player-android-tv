@@ -10,7 +10,7 @@ It was built for, and tested on, a Sony BRAVIA (Android 10). It should run on an
 
 ## Features
 
-- **Library from a USB drive**: finds discs up to four folders deep and sorts them into *Continue watching*, *4K Ultra HD*, *Blu-ray*, *DVD* and *Video files*. Titles and artwork come from the disc itself (`BDMV/META`), or from your own `poster.jpg`/`fanart.jpg`. TV discs are named consistently ("Season 4 Disc 1") and sorted in order.
+- **Library from a USB drive**: finds discs up to four folders deep and sorts them into *Continue watching*, *4K Ultra HD*, *Blu-ray*, *DVD* and *Video files*. Each category is split into a row per first letter (*DVD · A*, *DVD · B*…), ignoring a leading "The". Titles and artwork come from the disc itself (`BDMV/META`), or from your own `poster.jpg`/`fanart.jpg`. TV discs are named consistently ("Season 4 Disc 1") and sorted in order.
 - **Discs identified by what's inside them**, including inside `.iso` images (UDF 1.02–2.60 and ISO9660), never by file size: Blu-ray, 4K UHD or DVD, and whether a Blu-ray uses Java menus.
 - **DVD menus**, complete with animated menus and transitions. *Main video* skips the menus and trailers and goes straight to the film.
 - **Blu-ray menus** for discs with HDMV menus, including pop-up menus. Discs with Java (BD-J) menus, which no Android player can run, play the main video, and titles, chapters, audio and subtitles are in the player's own menu.
